@@ -73,6 +73,27 @@ function selectCell(source, field, value, options, label, disabled = false) {
   return td;
 }
 
+function toggleCell(source, field, value, label, disabled = false, requestField = field, resultField = field) {
+  if (value == null) return cell(null);
+  const td = cell(null, false, typeof value === 'boolean' ? Number(value) : value);
+  td.textContent = '';
+  td.className = 'switch-cell';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'switch';
+  Object.assign(button.dataset, {source, field, requestField, resultField, value: String(Boolean(value))});
+  button.setAttribute('role', 'switch');
+  button.setAttribute('aria-checked', String(Boolean(value)));
+  button.setAttribute('aria-label', label + source);
+  button.title = label + source;
+  button.disabled = disabled;
+  const feedback = document.createElement('span');
+  feedback.className = field + '-feedback';
+  feedback.setAttribute('aria-live', 'polite');
+  td.append(button, feedback);
+  return td;
+}
+
 function bulkCell(source, states) {
   const sortValue = `${String(states.queued).padStart(5, '0')},${String(states.failed).padStart(5, '0')}`;
   const td = cell('', false, sortValue);
@@ -88,9 +109,9 @@ function bulkCell(source, states) {
 }
 
 function historyRow(item) {
-  const tr = row([cell(item.id, true), cell(item.source), cell(item.weight),
-    cell(item.profile), cell(item.model), cell(item.state),
+  const tr = row([cell(item.source), cell(item.weight), cell(item.model),
     cell(item.model_turn_display, false, item.model_turn_seconds),
+    cell(item.id, true), cell(item.profile), cell(item.state),
     cell(item.finished_display, true, item.finished), cell(item.attempt_count, true)]);
   tr.dataset.historyId = item.id;
   return tr;
@@ -124,14 +145,15 @@ function renderDashboard(data) {
   fillBody('sources-body', sources.map(item => {
     const s = item.scheduler, states = item.states;
     return row([cell(item.source),
-      selectCell(item.source, 'enabled', s.enabled, [[true, 'running'], [false, 'paused']], 'Dispatch enabled for '),
-      selectCell(item.source, 'admission', s.admission_allowed, [[true, 'allowed'], [false, 'blocked']], 'Admission for ', data.maintenance),
       selectCell(item.source, 'weight', s.weight, Array.from({length: 10}, (_, i) => [i + 1, String(i + 1)]), 'Weight for '),
       ...['queued', 'running', 'lease', 'retry', 'delayed', 'failed', 'cancelled', 'completed'].map(key => cell(states[key])),
-      cell(item.completed_last_hour), cell(item.completed_last_24_hours), bulkCell(item.source, states)]);
+      cell(item.completed_last_hour), cell(item.completed_last_24_hours),
+      toggleCell(item.source, 'admission', s.admission_allowed, 'Admission for ', data.maintenance, 'allowed', 'admission_allowed'),
+      toggleCell(item.source, 'enabled', s.enabled, 'Dispatch enabled for '),
+      bulkCell(item.source, states)]);
   }), 15);
   fillBody('active-body', data.active_jobs.map(item => row([
-    cell(item.id, true), cell(item.source), cell(item.model), cell(item.weight), cell(item.state),
+    cell(item.source), cell(item.weight), cell(item.model), cell(item.id, true), cell(item.state),
     timestamp(cell(null), item.started), timestamp(cell(null), item.lease_until),
     cell(item.attempt_count, true), cell(item.retry_count)])), 9);
   const pause = byId('queue-pause');
@@ -158,7 +180,7 @@ function renderDashboard(data) {
     byId('forecast-holds').hidden = holds.length === 0;
     const selections = scenario ? scenario.next_selections : forecast.next_selections;
     fillBody('forecast-body', (selections || []).map(item => row([
-      cell(item.job_id), cell(item.source), cell(item.profile), cell(item.model), cell(item.weight),
+      cell(item.source), cell(item.weight), cell(item.model), cell(item.job_id), cell(item.profile),
       cell(item.mode), cell(item.reason, true), cell(duration(item.wait_seconds), false, item.wait_seconds)])), 8,
       'No eligible selections in this snapshot');
   }
@@ -248,10 +270,50 @@ function bindPolicySelect(form, field, requestField = field, resultField = field
   select.addEventListener('change', () => { desired = select.value; flush(); });
 }
 
+function bindToggle(button) {
+  const field = button.dataset.field, requestField = button.dataset.requestField, resultField = button.dataset.resultField;
+  const feedback = button.parentElement.querySelector('.' + field + '-feedback');
+  let saved = button.dataset.value === 'true', desired = saved, saving = false;
+  const paint = value => {
+    button.setAttribute('aria-checked', String(Boolean(value)));
+    button.dataset.value = String(Boolean(value));
+  };
+  const flush = async () => {
+    if (saving) return;
+    saving = true;
+    while (desired !== saved) {
+      const value = desired;
+      // No inline status text: the switch position is the only state shown.
+      if (feedback) { feedback.textContent = ''; feedback.className = field + '-feedback'; }
+      try {
+        const response = await fetch('/v1/sources/' + encodeURIComponent(button.dataset.source) + '/' + field, {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({[requestField]: value})
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'save failed');
+        saved = Boolean(result[resultField]);
+        if (desired === value) paint(saved);
+      } catch (error) {
+        if (desired === value) {
+          paint(saved);
+          if (feedback) {
+            feedback.className = field + '-feedback error';
+            feedback.textContent = error.message || 'Save failed';
+          }
+          break;
+        }
+      }
+    }
+    saving = false;
+  };
+  button.addEventListener('click', () => { desired = !desired; paint(desired); flush(); });
+}
+
 function bindControls() {
   document.querySelectorAll('.weight-form').forEach(form => bindPolicySelect(form, 'weight'));
   document.querySelectorAll('.enabled-form').forEach(form => bindPolicySelect(form, 'enabled'));
-  document.querySelectorAll('.admission-form').forEach(form => bindPolicySelect(form, 'admission', 'allowed', 'admission_allowed'));
+  document.querySelectorAll('.switch').forEach(button => bindToggle(button));
   document.querySelectorAll('.bulk-action').forEach(button => button.addEventListener('click', async () => {
     const count = Number(button.dataset.count), source = button.dataset.source, action = button.dataset.action;
     if (!window.confirm(action === 'queued/cancel' ? 'Cancel ' + count + ' queued jobs for ' + source + '?' :

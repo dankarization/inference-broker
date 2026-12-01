@@ -25,9 +25,17 @@ class Profile:
     default_context: int | None = None
 
 
+# One-shot smoke lane, not an OpenClaw/Ollama model override.
+from .llamacpp import PROFILE as LLAMACPP_PROFILE, MODEL as LLAMACPP_MODEL
+from .llamacpp_chat import PROFILE as LLAMACPP_CHAT_PROFILE
+
 # Server-owned execution defaults and slot/media contracts. Jobs may override
 # the model and token budgets subject to target-model physical validation.
 PROFILES = {
+    LLAMACPP_CHAT_PROFILE: Profile(LLAMACPP_CHAT_PROFILE, LLAMACPP_MODEL, 65_536, 4_096, 0,
+                                   request_timeout_seconds=660, executor="llamacpp-chat"),
+    LLAMACPP_PROFILE: Profile(LLAMACPP_PROFILE, LLAMACPP_MODEL, 8192, 512, 0,
+                              request_timeout_seconds=660, executor="llamacpp"),
     "nextcloud-eval-qwen-64k-v1": Profile(
         "nextcloud-eval-qwen-64k-v1", "qwen3-vl:30b", 65_536, 16_384, 300,
         max_images=4, request_timeout_seconds=1800,
@@ -230,6 +238,7 @@ for _name, _model in (
                              request_timeout_seconds=1800)
 
 _OPENCLAW_ROUTE_PROFILE_NAMES = (
+    LLAMACPP_CHAT_PROFILE,
     "openclaw", "openclaw-gemma4", "openclaw-qwen3-vl", "openclaw-nemotron3",
     "openclaw-unc-rvn-iq2xxs", "openclaw-ministral3", "openclaw-nemotron-nano",
     "openclaw-gemma4-26b", "openclaw-bolt-e4b", "openclaw-qwen3-vl-2b",

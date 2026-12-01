@@ -415,6 +415,7 @@ GEMMA26_CONTRACT = dict(
 )
 QWEN_EVAL_PROFILES = frozenset({"nextcloud-eval-qwen", QWEN64_PROFILE})
 NEXTCLOUD_PROFILES = frozenset({"nextcloud-qwen3-vl", "nextcloud-verify-gemma26"}) | QWEN_EVAL_PROFILES
+NEXTCLOUD_SOURCES = frozenset({"nextcloud", "nextcloud-alt10"})
 
 
 def validate_nextcloud_payload(request, profile_name="nextcloud-qwen3-vl"):

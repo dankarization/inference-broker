@@ -143,6 +143,27 @@
     var tbody = table.tBodies[0];
     var heads = table.querySelectorAll("thead th[data-sort-key]");
     var original = tbody ? Array.prototype.slice.call(tbody.rows) : [];
+    var storageKey = options.storageKey || (table.id ? "broker-sort:" + table.id : null);
+    function saveState() {
+      if (!storageKey) return;
+      try {
+        if (state.direction === "default") window.localStorage.removeItem(storageKey);
+        else window.localStorage.setItem(storageKey, JSON.stringify({ key: state.key, direction: state.direction }));
+      } catch (error) { /* storage unavailable: sorting still works for this load */ }
+    }
+    if (!options.state && storageKey) {
+      try {
+        var savedState = JSON.parse(window.localStorage.getItem(storageKey) || "null");
+        if (savedState && typeof savedState.key === "string" &&
+            (savedState.direction === "descending" || savedState.direction === "ascending")) {
+          var knownKey = false;
+          Array.prototype.forEach.call(heads, function (th) {
+            if (th.getAttribute("data-sort-key") === savedState.key) knownKey = true;
+          });
+          if (knownKey) state = { key: savedState.key, direction: savedState.direction };
+        }
+      } catch (error) { /* ignore malformed saved sort */ }
+    }
 
     function visibleRows() {
       return Array.prototype.filter.call(tbody.rows, function (tr) {
@@ -190,6 +211,7 @@
         state = nextState(state, key, defaultKey);
         applyHeaders();
         applySort();
+        saveState();
       });
     });
     applyHeaders();

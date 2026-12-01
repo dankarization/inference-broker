@@ -23,7 +23,7 @@ from .dashboard import MODEL_IDENTITY_SQL, history_display, snapshot as dashboar
 from .qwen_budget import (PROFILE as QWEN64_PROFILE, CONTRACT as QWEN64_CONTRACT,
                           snapshot as qwen64_snapshot, evidence as qwen64_evidence,
                           project as project_qwen64_evidence)
-from .compat import (CompatibilityError, UNCENSORED_EVAL_PROFILES, NEXTCLOUD_PROFILES, GEMMA26_CONTRACT,
+from .compat import (CompatibilityError, UNCENSORED_EVAL_PROFILES, NEXTCLOUD_PROFILES, NEXTCLOUD_SOURCES, GEMMA26_CONTRACT,
                      validate_nextcloud_payload,
                      validate_olya_decision_payload,
                      validate_olya_vision_payload,
@@ -34,7 +34,7 @@ from .profiles import EVALUATION_PROFILE_NAMES, OPENCLAW_EXECUTOR_PROFILE_NAMES,
 from . import nightly_eval, syncopia_daily, syncopia_summary
 from .profiles import NIGHTLY_PROFILE_NAMES, VOICE_PROFILE_NAMES
 from . import residency
-from . import voice
+from . import voice, llamacpp, llamacpp_chat
 from .evaluation import normalize_request as normalize_evaluation_request
 from .evaluation import validate_result as validate_evaluation_result
 from .asr import PROFILE as ASR_PROFILE, validate_payload as validate_asr_payload
@@ -306,10 +306,11 @@ class Broker:
                  checkpoint_interval_seconds=DEFAULT_CHECKPOINT_INTERVAL_SECONDS,
                  min_free_space_bytes=DEFAULT_MIN_FREE_SPACE_BYTES,
                  source_policy: SourcePolicy | None = None, whisper_executor=None,
-                 asr_release_on_llm_demand=False, nextcloud_priority=None):
+                 asr_release_on_llm_demand=False, nextcloud_priority=None, llamacpp_executor=None):
         # The retired external-priority argument is intentionally ignored.
         self.ollama, self.wol, self.clock, self.lease_seconds = ollama, wol, clock, lease_seconds
         self.whisper_executor = whisper_executor
+        self.llamacpp_executor = llamacpp_executor
         self._asr_ready_after = 0.0
         self._idle_fence_probe_after = 0.0
         self.asr_release_on_llm_demand = bool(asr_release_on_llm_demand)
@@ -769,7 +770,13 @@ class Broker:
             if not isinstance(options, dict):
                 raise ValueError("options must be an object")
             payload["options"] = {**payload.get("options", {}), **options}
-        if kind != "transcribe":
+        if source == llamacpp.SOURCE or profile == llamacpp.PROFILE:
+            if (source != llamacpp.SOURCE or profile != llamacpp.PROFILE or kind != "generate"
+                    or producer_storage is not None or not external_id or not source_item_id
+                    or self.llamacpp_executor is None):
+                raise ValueError("llama.cpp requires configured executor, dedicated source/profile and correlation IDs")
+            payload = llamacpp.normalize(payload)
+        if kind != "transcribe" and profile not in {llamacpp.PROFILE, llamacpp_chat.PROFILE}:
             self._validate_model_options(profile, payload)
         # Keep synchronous adapter contracts, while /v1/jobs runtime overrides
         # are applied after their schema/media validation.
@@ -805,8 +812,8 @@ class Broker:
             if source != "pilot-mainpc" or kind != "chat" or producer_storage is not None:
                 raise ValueError("Evaluation requires source pilot-mainpc and inline chat")
             payload = normalize_evaluation_request(payload, profile)
-        if source == "nextcloud" or profile in NEXTCLOUD_PROFILES:
-            if source != "nextcloud" or profile not in NEXTCLOUD_PROFILES or kind != "generate":
+        if source in NEXTCLOUD_SOURCES or profile in NEXTCLOUD_PROFILES:
+            if source not in NEXTCLOUD_SOURCES or profile not in NEXTCLOUD_PROFILES or kind != "generate":
                 raise ValueError("Nextcloud requires its dedicated source/profile and generate")
             if not external_id or not source_item_id:
                 raise ValueError("Nextcloud requires external_id and source_item_id")
@@ -815,6 +822,12 @@ class Broker:
                     or not isinstance(source_item_id, str) or re.fullmatch(r"[0-9]{1,128}", source_item_id) is None):
                     raise ValueError("Gemma26 requires bounded exact correlation/file identities")
             payload = validate_nextcloud_payload(payload, profile)
+        if profile == llamacpp_chat.PROFILE:
+            if (source != "openclaw" or kind != "chat" or producer_storage is not None
+                    or self.llamacpp_executor is None
+                    or not getattr(self.llamacpp_executor, "chat_enabled", False)):
+                raise ValueError("Inkling chat requires enabled executor, source openclaw and kind chat")
+            payload = llamacpp_chat.normalize(payload)
         if (source == "openclaw" or profile in OPENCLAW_EXECUTOR_PROFILE_NAMES) and kind != "chat":
             raise ValueError("OpenClaw profile requires source openclaw and kind chat")
         if source == "openclaw" or profile in OPENCLAW_EXECUTOR_PROFILE_NAMES:
@@ -882,6 +895,10 @@ class Broker:
             payload["model"] = requested_model
         if options is not None:
             payload["options"] = {**payload.get("options", {}), **options}
+        if profile == llamacpp.PROFILE:
+            payload = llamacpp.normalize(payload)  # recheck merged runtime overrides
+        if profile == llamacpp_chat.PROFILE:
+            payload = llamacpp_chat.normalize(payload)
         source_item_id = self._correlation_value("source_item_id", source_item_id)
         external_id = self._correlation_value("external_id", external_id)
         if self.source_policy is not None and source not in self.source_policy.snapshot()["sources"]:
@@ -903,7 +920,7 @@ class Broker:
                         (source, external_id),
                     ).fetchone()
                     tombstone_is_idempotent = tombstone is not None and (
-                        source in {"olya-vision", "olya-decision", "syncopia-telegram-memory", "openclaw", "nextcloud", "pilot-mainpc", "local-voice", nightly_eval.SOURCE, ASR_PROFILE}
+                        source in {"olya-vision", "olya-decision", "syncopia-telegram-memory", "openclaw", "nextcloud", "pilot-mainpc", "local-voice", llamacpp.SOURCE, nightly_eval.SOURCE, ASR_PROFILE}
                         or producer_storage is not None
                         or tombstone["producer_attempt_id"] is not None
                     )
@@ -940,7 +957,7 @@ class Broker:
                         or existing["result_storage_mode"] != "broker_temporary"
                     )
                     if (
-                        source in {"olya-vision", "olya-decision", "syncopia-telegram-memory", "openclaw", "nextcloud", "pilot-mainpc", "local-voice", nightly_eval.SOURCE, ASR_PROFILE}
+                        source in {"olya-vision", "olya-decision", "syncopia-telegram-memory", "openclaw", "nextcloud", "pilot-mainpc", "local-voice", llamacpp.SOURCE, nightly_eval.SOURCE, ASR_PROFILE}
                         or producer_storage is not None
                         or existing_has_producer_storage
                     ):
@@ -967,12 +984,12 @@ class Broker:
                                 raise ValueError(
                                     "producer storage idempotency conflict for existing correlation"
                                 )
-                        if source in {"openclaw", "nextcloud", "pilot-mainpc", "local-voice", nightly_eval.SOURCE, ASR_PROFILE} and (
+                        if source in {"openclaw", "nextcloud", "pilot-mainpc", "local-voice", llamacpp.SOURCE, nightly_eval.SOURCE, ASR_PROFILE} and (
                             existing["profile"] != profile or existing["kind"] != kind
                             or existing["input_hash"] != content_evidence(payload)[0]
                         ):
                             raise ValueError("idempotency key was used for another request")
-                        if source in {"nextcloud", "pilot-mainpc", "local-voice", nightly_eval.SOURCE} and existing["source_item_id"] != source_item_id:
+                        if source in {"nextcloud", "pilot-mainpc", "local-voice", llamacpp.SOURCE, nightly_eval.SOURCE} and existing["source_item_id"] != source_item_id:
                             raise ValueError("source correlation item conflict")
                         if source == "nextcloud":
                             self._promote_nextcloud_locked(existing, nextcloud_priority)
@@ -1229,7 +1246,7 @@ class Broker:
         """Opt-in final-only wire contract: no payload, thinking or raw errors."""
         if job is None:
             return None
-        if job.get("source") != "nextcloud" or job.get("profile") not in NEXTCLOUD_PROFILES:
+        if job.get("source") not in NEXTCLOUD_SOURCES or job.get("profile") not in NEXTCLOUD_PROFILES:
             raise ValueError("projection requires a dedicated Nextcloud job")
         result = {name: job.get(name) for name in (
             "id", "source", "profile", "kind", "external_id", "source_item_id", "state",
@@ -1249,16 +1266,31 @@ class Broker:
             result["request_contract"] = {**GEMMA26_CONTRACT,
                 "options": dict(GEMMA26_CONTRACT["options"])}
         raw = job.get("result")
+        if "request_contract" in result:
+            # Legacy consumers pin this recipe byte-for-byte. It describes
+            # profile defaults, not a claim about an individual execution TTL.
+            result["request_contract_basis"] = "profile_defaults"
+            configured = result["request_contract"]["keep_alive"]
+            actual = None
+            evidence = "not_executed"
+            if job.get("state") == "completed":
+                evidence = "unavailable"
+                if isinstance(raw, dict):
+                    actual = configured
+                    evidence = "profile_default"
+                    policy = raw.get("_broker_residency")
+                    if (isinstance(policy, dict) and policy.get("reason") == "queued_gpu_voice"
+                            and type(policy.get("effective_keep_alive_seconds")) is int
+                            and type(policy.get("configured_keep_alive_seconds")) is int
+                            and 0 < policy["effective_keep_alive_seconds"] <= policy["configured_keep_alive_seconds"]):
+                        configured = policy["configured_keep_alive_seconds"]
+                        actual = policy["effective_keep_alive_seconds"]
+                        evidence = "broker_receipt"
+            result["execution_keep_alive"] = {
+                "configured_seconds": configured, "actual_seconds": actual,
+                "evidence": evidence,
+            }
         if isinstance(raw, dict):
-            policy = raw.get("_broker_residency")
-            if (isinstance(policy, dict) and policy.get("reason") == "queued_gpu_voice"
-                    and type(policy.get("effective_keep_alive_seconds")) is int
-                    and type(policy.get("configured_keep_alive_seconds")) is int
-                    and 0 < policy["effective_keep_alive_seconds"] <= policy["configured_keep_alive_seconds"]):
-                # Completed receipts report the actual TTL, not the default
-                # advertised before execution. No backend object is forwarded.
-                if "request_contract" in result:
-                    result["request_contract"]["keep_alive"] = policy["effective_keep_alive_seconds"]
             if job.get("profile") == QWEN64_PROFILE:
                 result["execution_evidence"] = project_qwen64_evidence(raw.get("_broker_execution_evidence"))
             # Scalars only: malformed nested values must never tunnel reasoning
@@ -1394,6 +1426,10 @@ class Broker:
                 raise ValueError("nightly evaluation never retries/requeues")
             if row["state"] not in {"failed", "cancelled"}:
                 raise ValueError("only failed or cancelled jobs may be retried")
+            fence = self.executor_fence()
+            if (fence and fence["job_id"] == job_id
+                    and fence["request_id"].startswith((llamacpp.PREFIX, llamacpp_chat.PREFIX))):
+                raise ValueError("llama.cpp outcome unresolved; reconcile exact receipt before retry")
             if row["compaction_state"] != "full":
                 raise ValueError("job retry retention has expired")
             if self.source_policy is not None and not self.source_policy.admission_allowed(row["source"]):
@@ -2544,12 +2580,42 @@ class Broker:
         if fence is None:
             return True
         from . import voice_gpu
+        if fence["request_id"].startswith((llamacpp.PREFIX, llamacpp_chat.PREFIX)):
+            return bool(self.llamacpp_executor and self.llamacpp_executor.reconcile(self, fence))
         if fence['request_id'].startswith(voice_gpu.PREFIX):
             return voice_gpu.reconcile(self, fence)
         if self.whisper_executor and self.whisper_executor.can_release(fence["request_id"]):
             self.clear_executor_fence(fence["request_id"])
             return self.executor_fence() is None
         return False
+
+    def recover_llamacpp_result(self, fence, result):
+        """Import a lost exact receipt before releasing its durable identity."""
+        with self.lock:
+            if self.executor_fence() != fence:
+                return False
+            row = self.db.execute("SELECT * FROM jobs WHERE id=?", (fence["job_id"],)).fetchone()
+            chat = fence["request_id"].startswith(llamacpp_chat.PREFIX)
+            expected = (llamacpp_chat.PROFILE, "openclaw", "chat") if chat else (llamacpp.PROFILE, llamacpp.SOURCE, "generate")
+            if row is None or (row["profile"], row["source"], row["kind"]) != expected:
+                return False
+            (llamacpp_chat.validate_result if chat else llamacpp.validate_result)(result)
+            if row["state"] in {"completed", "cancelled"}:
+                return True
+            if row["state"] != "failed":
+                return False
+            # Explicit retries cannot race this path while its fence exists.
+            # Preserve a cancellation requested before the transport failed.
+            cancelled = self.db.execute(
+                "SELECT 1 FROM audit_events WHERE job_id=? AND attempt_no=? "
+                "AND event_type=\'job.cancel_requested\' LIMIT 1",
+                (row["id"], row["attempt_count"]),
+            ).fetchone()
+            with self._claim_transaction():
+                self.db.execute("UPDATE jobs SET error=NULL,state=? WHERE id=?",
+                                ("cancel_requested" if cancelled else "failed", row["id"]))
+                self._finish_execution(row, result, "llama.cpp exact durable receipt recovered; no re-execution")
+            return True
 
     def dispatch_once(self, allowed_sources: frozenset[str] | None = None, policy: SourcePolicy | None = None, drain_check: bool = False) -> bool:
         if policy is None:
@@ -2736,6 +2802,26 @@ class Broker:
         return True
 
     def _execute(self, row):
+        if row["profile"] == llamacpp_chat.PROFILE:
+            if (row["source"] != "openclaw" or row["kind"] != "chat"
+                    or self.llamacpp_executor is None
+                    or not getattr(self.llamacpp_executor, "chat_enabled", False)):
+                raise ValueError("Inkling chat persisted execution contract drift")
+            self.wol.wake()
+            result = self.llamacpp_executor.run_chat(self, row, 300)
+            llamacpp_chat.validate_result(result)
+            self._finish_execution(row, result, "queued llama.cpp chat; exact server child exit confirmed")
+            self.reconcile_executor_fence()
+            return
+        if row["profile"] == llamacpp.PROFILE:
+            if (row["source"] != llamacpp.SOURCE or row["kind"] != "generate"
+                    or self.llamacpp_executor is None):
+                raise ValueError("llama.cpp persisted execution contract drift")
+            self.wol.wake()
+            result = self.llamacpp_executor.run(self, row, 300)
+            self._finish_execution(row, result, "one-shot llama.cpp CLI exited; GPU release tracked by durable fence")
+            self.reconcile_executor_fence()  # result commits before its custody identity is released
+            return
         if row["profile"] == ASR_PROFILE:
             if self.whisper_executor is None:
                 raise RuntimeError("ASR executor disabled")

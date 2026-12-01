@@ -43,6 +43,12 @@ def normalize_request(request: Any, profile_override=None) -> dict:
     if profile_name is None and profile_override is None:
         raise OpenClawRequestError("model must be a configured OpenClaw model")
     profile = profile_override or PROFILES[profile_name]
+    if profile.executor == "llamacpp-chat":
+        from .llamacpp_chat import normalize
+        try:
+            return normalize(request)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise OpenClawRequestError(str(exc)) from exc
     if not isinstance(request.get("stream", True), bool):
         raise OpenClawRequestError("stream must be boolean")
     messages = request.get("messages")

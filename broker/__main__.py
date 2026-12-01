@@ -134,6 +134,13 @@ def main() -> None:
         source_policy=policy,
         asr_release_on_llm_demand=dispatch_enabled(os.environ.get('BROKER_ASR_RELEASE_ON_LLM_DEMAND','false')),
     )
+    if os.environ.get("BROKER_LLAMACPP_URL") or os.environ.get("BROKER_LLAMACPP_TOKEN_FILE"):
+        from .llamacpp import LlamaCppHTTP
+        token = storage_token(os.environ.get("BROKER_LLAMACPP_TOKEN_FILE"))
+        if not token or not os.environ.get("BROKER_LLAMACPP_URL"):
+            raise ValueError("llama.cpp requires both URL and token file")
+        broker.llamacpp_executor = LlamaCppHTTP(os.environ["BROKER_LLAMACPP_URL"], token,
+            chat_enabled=dispatch_enabled(os.environ.get("BROKER_LLAMACPP_CHAT_ENABLED", "false")))
     asr_api = None
     if os.environ.get("BROKER_ASR_SPOOL"):
         from .asr import ASRAPI, Spool, WhisperExecutor, WhisperHTTP

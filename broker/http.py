@@ -9,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .compat import (CompatibilityError, stream_frames, submit as submit_compatibility,
+from .compat import (CompatibilityError, NEXTCLOUD_SOURCES, stream_frames, submit as submit_compatibility,
                      submit_olya_decision, submit_olya_vision, submit_shutterstock_canary,
                      submit_shutterstock_video, submit_syncopia_memory)
 from .profiles import OPENCLAW_PROFILES_BY_MODEL, PROFILES, VOICE_PROFILE_NAMES
@@ -232,7 +232,7 @@ def serve(broker, host="127.0.0.1", port=8088, policy=None, storage_token=None, 
                 try:
                     if not isinstance(body, dict): raise ValueError("request body must be JSON object")
                     projection = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("projection")
-                    if projection is not None and (projection != ["nextcloud-final-v1"] or body.get("source") != "nextcloud"):
+                    if projection is not None and (projection != ["nextcloud-final-v1"] or body.get("source") not in NEXTCLOUD_SOURCES):
                         raise ValueError("unsupported projection")
                     result = broker.submit(body["profile"], body["kind"], body.get("payload", {}),
                                            body.get("source"), body.get("source_item_id"),
