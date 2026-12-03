@@ -73,8 +73,13 @@ function selectCell(source, field, value, options, label, disabled = false) {
   return td;
 }
 
+// A refresh must not detach controls while writes are pending, nor apply a
+// snapshot/error from a read that began before the latest switch mutation.
+let pendingSwitches = 0;
+let switchRevision = 0;
+
 function toggleCell(source, field, value, label, disabled = false, requestField = field, resultField = field) {
-  if (value == null) return cell(null);
+  if (typeof value !== 'boolean') return cell(null);
   const td = cell(null, false, typeof value === 'boolean' ? Number(value) : value);
   td.textContent = '';
   td.className = 'switch-cell';
@@ -275,28 +280,35 @@ function bindToggle(button) {
   const feedback = button.parentElement.querySelector('.' + field + '-feedback');
   let saved = button.dataset.value === 'true', desired = saved, saving = false;
   const paint = value => {
-    button.setAttribute('aria-checked', String(Boolean(value)));
-    button.dataset.value = String(Boolean(value));
+    button.setAttribute('aria-checked', String(value));
+    button.dataset.value = String(value);
+    button.parentElement.setAttribute('data-sort-value', Number(value));
   };
   const flush = async () => {
     if (saving) return;
     saving = true;
-    while (desired !== saved) {
-      const value = desired;
-      // No inline status text: the switch position is the only state shown.
-      if (feedback) { feedback.textContent = ''; feedback.className = field + '-feedback'; }
-      try {
-        const response = await fetch('/v1/sources/' + encodeURIComponent(button.dataset.source) + '/' + field, {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({[requestField]: value})
-        });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'save failed');
-        saved = Boolean(result[resultField]);
-        if (desired === value) paint(saved);
-      } catch (error) {
-        if (desired === value) {
-          paint(saved);
+    pendingSwitches++; switchRevision++;
+    try {
+      while (desired !== saved) {
+        const value = desired;
+        // Preserve the current UI: only the switch position signals success.
+        if (feedback) { feedback.textContent = ''; feedback.className = field + '-feedback'; }
+        try {
+          const response = await fetch('/v1/sources/' + encodeURIComponent(button.dataset.source) + '/' + field, {
+            ...readOptions(), method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({[requestField]: value})
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result?.error || 'save failed');
+          if (typeof result?.[resultField] !== 'boolean') throw new Error('Invalid control response');
+          saved = result[resultField];
+          // A valid server response is authoritative. Only a newer user intent
+          // can require another write, never a malformed or differing response.
+          if (desired === value) { desired = saved; paint(saved); }
+        } catch (error) {
+          // A failed/timed-out write may have committed: do not automatically
+          // repeat it or send a compensating write. A fresh read can reconcile.
+          desired = saved; paint(saved);
           if (feedback) {
             feedback.className = field + '-feedback error';
             feedback.textContent = error.message || 'Save failed';
@@ -304,10 +316,15 @@ function bindToggle(button) {
           break;
         }
       }
+    } finally {
+      saving = false;
+      pendingSwitches--; switchRevision++;
     }
-    saving = false;
   };
-  button.addEventListener('click', () => { desired = !desired; paint(desired); flush(); });
+  button.addEventListener('click', () => {
+    if (button.disabled) return;
+    desired = !desired; paint(desired); flush();
+  });
 }
 
 function bindControls() {
@@ -378,11 +395,13 @@ function observeHistory() {
 }
 
 async function loadDashboard() {
-  if (document.hidden || inFlight) return;
+  if (document.hidden || inFlight || pendingSwitches) return;
+  const revision = switchRevision;
   inFlight = true;
   try {
     const response = await fetch('/v1/dashboard', readOptions());
     const data = await response.json();
+    if (revision !== switchRevision || pendingSwitches) return;
     if (!response.ok && data.observation?.state !== 'unavailable') throw new Error('dashboard read failed');
     const view = captureView();
     if (renderDashboard(data)) {
@@ -390,6 +409,7 @@ async function loadDashboard() {
       if (!renderedOnce) { renderedOnce = true; observeHistory(); }
     }
   } catch (error) {
+    if (revision !== switchRevision || pendingSwitches) return;
     setNotice('dashboard-error', 'Dashboard data unavailable: ' + (error.message || 'request failed') + '.');
     setLive(false);
   } finally {

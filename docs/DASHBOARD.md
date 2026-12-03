@@ -39,6 +39,24 @@
   snapshots retain their explicit stale label. JavaScript is required for live
   rows; the unavailable HTML shell remains legible without it.
 
+## Source switch write safety
+
+Dispatch and admission retain the installed icon-only switches and existing
+endpoints. Admission stays disabled during admission maintenance. Each control
+serializes writes and coalesces rapid clicks to the latest desired value; it
+does not create a new backend queue or alter source/global pause semantics.
+Only a Boolean response field confirms a save. A malformed response, HTTP/JSON
+error or timeout displays an error and stops that flush without automatically
+retrying an uncertain write or sending a compensating write. A later fresh
+snapshot can reconcile the authoritative state; a new explicit click can retry.
+
+While any source switch write is pending, dashboard refresh cannot replace the
+controls. Reads begun before a switch mutation are discarded, including their
+errors, even if they finish after the write. Subsequent fresh reads remain
+authoritative. Successful saves still use only the switch position, not new
+inline status labels. These safeguards are adapted from the historical
+source-switches change `c86fbdd`; its old UI is not promoted wholesale.
+
 ## Files and validators
 
 The package includes:
@@ -73,9 +91,11 @@ Unavailable HTML is `no-store`.
 2. Prefer writing each new file beside its destination and atomically renaming it
    into place. Do not update a file in place while it is being read. For changes
    spanning files, keep old/new interfaces compatible during replacement.
-3. Reload `/dashboard` (or wait for its 30-second background refresh). Changed
-   files are re-read by the existing HTTP server, including after conditional
-   requests. Do not restart or drain the broker for a frontend-only update.
+3. Reload `/dashboard` to load changed JavaScript/HTML/CSS. The JSON-only
+   30-second background refresh does not reload an already executing script.
+   Changed assets are re-read by the existing HTTP server, including after
+   conditional requests. Do not restart or drain the broker for a frontend-only
+   update; do not click Resume or change source controls as part of deployment.
 4. Roll back UI by restoring the previous asset bytes; reload the page again.
 
 This implementation itself changes Python HTTP routing and needs a one-time
@@ -100,7 +120,9 @@ unavailable/stale states and fetch-failure recovery, and additionally covers the
 new contract: the mm:ss/h:mm:ss duration table (shared with Python through
 `tests/duration_format_cases.json`), no `http-equiv` meta refresh, a 30-second
 timer, the visibility pause/resume, and sort plus scroll preservation across a
-render tick. The unittest wrapper skips only this DOM check when Node is
+render tick. It also exercises malformed switch responses, single-flight/latest
+intent coalescing, disabled admission and overlapping stale reads/errors, using
+synthetic HTTP responses only. The unittest wrapper skips only this DOM check when Node is
 unavailable; Node is not a runtime requirement.
 
 A real-browser check (headless Chromium over CDP, no npm dependency) is not part

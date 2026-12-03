@@ -151,6 +151,183 @@ async function boot(data, unavailableShell = false, fail = false, noObserver = f
     id: id => document.getElementById(id)};
 }
 
+// Focused switch regressions share the real page/renderer with the layout tests.
+async function switchRegressions() {
+  let checked = 0;
+  const data = {...fixture, maintenance: false, queue_paused: true,
+    sources: [source('source / one', 1), source('other', 2)]};
+  data.sources[0].scheduler.enabled = false;
+  const getSwitch = (page, field, name = 'source / one') => page.document.querySelectorAll('.switch')
+    .find(button => button.dataset.field === field && button.dataset.source === name);
+  const deferredWrites = page => {
+    const writes = [], replies = [], reads = [];
+    page.context.fetch = (url, options = {}) => {
+      if (options.method !== 'POST') reads.push(url);
+      assert.equal(options.method, 'POST', 'pending writes must block dashboard refresh');
+      writes.push({url, body: JSON.parse(options.body)});
+      return new Promise((resolve, reject) => replies.push({resolve, reject}));
+    };
+    return {writes, replies, reads};
+  };
+  const settle = async (page, replies, body, ok = true) => {
+    replies.shift().resolve({ok, json: async () => body});
+    await page.flush();
+  };
+
+  // Disabled admission remains inert even under a synthetic click.
+  const maintenance = await boot({...data, maintenance: true});
+  const disabled = getSwitch(maintenance, 'admission');
+  const disabledIO = deferredWrites(maintenance);
+  await disabled.fire('click'); await maintenance.flush();
+  assert.equal(disabled.disabled, true);
+  assert.equal(disabledIO.writes.length, 0);
+  assert.equal(disabled.getAttribute('aria-checked'), 'false');
+  checked++;
+
+  // One outstanding write per control; only the latest click is sent next.
+  const coalesced = await boot(data), paused = getSwitch(coalesced, 'enabled');
+  const {writes, replies, reads} = deferredWrites(coalesced);
+  assert.equal(paused.getAttribute('role'), 'switch');
+  assert.equal(paused.getAttribute('aria-checked'), 'false');
+  assert.equal(paused.className, 'switch');
+  assert.equal(paused.textContent, '', 'retain the installed icon-only UI');
+  await paused.fire('click'); await paused.fire('click'); await paused.fire('click');
+  await coalesced.context.loadDashboard();
+  assert.equal(writes.length, 1);
+  assert.equal(reads.length, 0);
+  assert.deepEqual(writes[0], {url: '/v1/sources/source%20%2F%20one/enabled', body: {enabled: true}});
+  await settle(coalesced, replies, {enabled: true});
+  assert.equal(writes.length, 1, 'intermediate intents must coalesce');
+  assert.equal(paused.getAttribute('aria-checked'), 'true');
+  assert.equal(paused.parentElement.getAttribute('data-sort-value'), '1');
+  assert.equal(paused.parentElement.querySelector('.enabled-feedback').textContent, '');
+  await paused.fire('click'); await paused.fire('click');
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1].body, {enabled: false});
+  await settle(coalesced, replies, {enabled: false});
+  assert.equal(writes.length, 3);
+  assert.deepEqual(writes[2].body, {enabled: true});
+  await coalesced.context.loadDashboard();
+  assert.equal(writes.length, 3, 'the entire coalesced flush protects controls');
+  assert.equal(reads.length, 0);
+  await settle(coalesced, replies, {enabled: true});
+  assert.equal(paused.getAttribute('aria-checked'), 'true');
+  assert.equal(coalesced.id('queue-pause').dataset.paused, 'true');
+  checked++;
+
+  // HTTP 200 is not enough: reject missing/wrongly typed booleans, once only.
+  for (const field of ['enabled', 'admission']) {
+    const resultField = field === 'enabled' ? 'enabled' : 'admission_allowed';
+    const requestField = field === 'enabled' ? 'enabled' : 'allowed';
+    for (const invalid of [{}, null, [], true, 'true', ...['false', 0, 1, null].map(v => ({[resultField]: v}))]) {
+      const page = await boot(data), button = getSwitch(page, field);
+      const io = deferredWrites(page);
+      await button.fire('click');
+      assert.deepEqual(io.writes[0].body, {[requestField]: true});
+      await settle(page, io.replies, invalid);
+      assert.equal(io.writes.length, 1, 'malformed response must not issue another POST');
+      assert.equal(button.getAttribute('aria-checked'), 'false');
+      assert.equal(button.dataset.value, 'false');
+      assert.match(button.parentElement.textContent, /Invalid control response/);
+      // A subsequent explicit click (not an automatic retry) is still possible.
+      await button.fire('click');
+      assert.deepEqual(io.writes[1].body, {[requestField]: true});
+      await settle(page, io.replies, {[resultField]: true});
+      assert.equal(button.getAttribute('aria-checked'), 'true');
+      checked++;
+    }
+  }
+
+  // Even a newer click must not turn an ambiguous failure into an automatic write.
+  const ambiguous = await boot(data), ambiguousButton = getSwitch(ambiguous, 'enabled');
+  const ambiguousIO = deferredWrites(ambiguous);
+  await ambiguousButton.fire('click'); await ambiguousButton.fire('click');
+  await settle(ambiguous, ambiguousIO.replies, {});
+  assert.equal(ambiguousIO.writes.length, 1);
+  assert.equal(ambiguousButton.getAttribute('aria-checked'), 'false');
+  assert.match(ambiguousButton.parentElement.textContent, /Invalid control response/);
+  checked++;
+
+  // Do not render an operable switch for a malformed snapshot boolean.
+  const badSnapshot = await boot({...data, sources: [
+    {...source('invalid', 1), scheduler: {weight: 1, enabled: 'false', admission_allowed: 0}}
+  ]});
+  assert.equal(badSnapshot.document.querySelectorAll('.switch').length, 0);
+  checked++;
+
+  // A valid authoritative response differing from intent must not loop either.
+  const differing = await boot(data), different = getSwitch(differing, 'enabled');
+  const differentIO = deferredWrites(differing);
+  await different.fire('click'); await settle(differing, differentIO.replies, {enabled: false});
+  assert.equal(differentIO.writes.length, 1);
+  assert.equal(different.getAttribute('aria-checked'), 'false');
+  checked++;
+
+  // HTTP, transport and JSON failures all release the write barrier, without retry.
+  for (const failure of ['http', 'network', 'json']) {
+    const page = await boot(data), button = getSwitch(page, 'admission');
+    const io = deferredWrites(page);
+    await button.fire('click');
+    if (failure === 'http') await settle(page, io.replies, {error: 'denied'}, false);
+    if (failure === 'network') io.replies.shift().reject(new Error('offline'));
+    if (failure === 'json') io.replies.shift().resolve({ok: true, json: async () => { throw new Error('bad JSON'); }});
+    await page.flush();
+    assert.equal(io.writes.length, 1);
+    assert.equal(button.getAttribute('aria-checked'), 'false');
+    assert.match(button.parentElement.textContent, /denied|offline|bad JSON/);
+    page.context.fetch = async () => ({ok: true, json: async () => data});
+    await page.context.loadDashboard();
+    assert.notEqual(getSwitch(page, 'admission'), button, 'barrier must be released on failure');
+    checked++;
+  }
+
+  // Pending writes on independent sources share the refresh barrier, not state.
+  const parallel = await boot(data), parallelIO = deferredWrites(parallel);
+  await getSwitch(parallel, 'enabled').fire('click');
+  await getSwitch(parallel, 'enabled', 'other').fire('click');
+  assert.equal(parallelIO.writes.length, 2);
+  await settle(parallel, parallelIO.replies, {enabled: true});
+  await parallel.context.loadDashboard();
+  assert.equal(parallelIO.writes.length, 2, 'one settled source must not release another');
+  assert.equal(parallelIO.reads.length, 0);
+  await settle(parallel, parallelIO.replies, {enabled: false});
+  parallel.context.fetch = async () => ({ok: true, json: async () => data});
+  await parallel.context.loadDashboard();
+  assert.equal(getSwitch(parallel, 'enabled').getAttribute('aria-checked'), 'false');
+  checked++;
+
+  // Ignore both data AND errors from reads that overlap a switch transaction,
+  // including reads resolving after the transaction already completed.
+  for (const outcome of ['ok', 'unavailable', 'http', 'network', 'json']) {
+    for (const finishWriteFirst of [false, true]) {
+      const page = await boot(data), button = getSwitch(page, 'enabled');
+      let resolveRead, rejectRead;
+      page.context.fetch = () => new Promise((resolve, reject) => { resolveRead = resolve; rejectRead = reject; });
+      const stale = page.context.loadDashboard();
+      const io = deferredWrites(page);
+      await button.fire('click');
+      if (finishWriteFirst) await settle(page, io.replies, {enabled: true});
+      if (outcome === 'network') rejectRead(new Error('stale network failure'));
+      else resolveRead({ok: outcome === 'ok', json: async () => {
+        if (outcome === 'json') throw new Error('stale JSON failure');
+        return outcome === 'unavailable' ? {observation: {state: 'unavailable'}} : data;
+      }});
+      await stale;
+      assert.equal(getSwitch(page, 'enabled'), button, 'stale read must not detach controls');
+      assert.equal(button.getAttribute('aria-checked'), 'true');
+      assert.equal(page.id('dashboard-live').hidden, false, 'stale read errors must not hide controls');
+      assert.equal(page.id('dashboard-error').hidden, true);
+      if (!finishWriteFirst) await settle(page, io.replies, {enabled: true});
+      // A later read, unlike the invalidated one, remains authoritative.
+      page.context.fetch = async () => ({ok: true, json: async () => data});
+      await page.context.loadDashboard();
+      assert.equal(getSwitch(page, 'enabled').getAttribute('aria-checked'), 'false');
+      checked++;
+    }
+  }
+  console.log(`source switch regressions PASS (${checked} scenarios)`);
+}
+
 const durationCases = JSON.parse(
   fs.readFileSync(path.join(root, 'tests/duration_format_cases.json'), 'utf8')).cases;
 
@@ -177,15 +354,16 @@ const durationCases = JSON.parse(
   assert.deepEqual(id('sources-body').rows.map(tr => tr.cells[0].textContent),
     ['weight-1-a', 'weight-1-b', 'weight-2', 'weight-10', 'unknown']);
   assert.equal(id('sources-body').rows[0].cells.length, 15);
-  assert.equal(document.querySelector('.admission-form').elements.admission.disabled, true);
+  assert.equal(document.querySelectorAll('.switch').find(b => b.dataset.field === 'admission').disabled, true);
   assert.equal(document.querySelector('.weight-form').elements.weight.options.length, 10);
-  assert.equal(id('active-body').rows[0].cells[0].textContent, '<script>job</script>');
-  assert.equal(id('active-body').rows[0].cells[0].children.length, 0);
+  assert.equal(id('active-body').rows[0].cells[3].textContent, '<script>job</script>');
+  assert.equal(id('active-body').rows[0].cells[3].children.length, 0);
   assert.equal(id('active-body').rows[0].cells[2].textContent, 'generic:override');
   assert.equal(id('active-body').rows[0].cells[5].textContent, '2026-08-29 12:30:00 UTC+04:00 (Asia/Tbilisi)');
   assert.equal(id('active-body').rows[0].cells[5].title, '2026-08-29T08:30:00Z (epoch 1787992200)');
   assert.equal(id('active-body').rows[0].cells[6].textContent, '—');
-  assert.equal(id('forecast-body').rows[0].cells[2].textContent, 'interactive');
+  assert.equal(id('forecast-body').rows[0].cells[2].textContent, 'test-model');
+  assert.equal(id('forecast-body').rows[0].cells[4].textContent, 'interactive');
   assert.equal(id('forecast-body').rows[0].cells[7].textContent, '02:30');
   assert.equal(id('forecast-body').rows[0].cells[7].getAttribute('data-sort-value'), '150.2');
   assert.equal(id('contingency').parentElement.hidden, false);
@@ -203,7 +381,7 @@ const durationCases = JSON.parse(
   assert.match(conditional.id('forecast-basis').textContent, /source schedule boundary/);
   assert.match(conditional.id('forecast-holds').textContent, /Queue is paused/);
   assert.equal(conditional.id('forecast-holds').hidden, false);
-  assert.equal(conditional.id('forecast-body').rows[0].cells[0].textContent, 'next');
+  assert.equal(conditional.id('forecast-body').rows[0].cells[3].textContent, 'next');
   assert.equal(conditional.id('contingency').textContent, '<explicit uncertainty>');
 
   const emptyForecast = await boot({...fixture, forecast: {
@@ -221,13 +399,13 @@ const durationCases = JSON.parse(
   assert.match(allSources.id('forecast-basis').textContent, /all currently eligible sources/);
   assert.match(allSources.id('forecast-basis').textContent, /source schedule boundary/);
   assert.doesNotMatch(allSources.id('forecast-basis').textContent, /Nextcloud is excluded/);
-  assert.equal(allSources.id('forecast-body').rows[0].cells[0].textContent, 'next');
+  assert.equal(allSources.id('forecast-body').rows[0].cells[3].textContent, 'next');
 
   const initial = id('history-body').rows[0].cells.map(td => td.textContent);
-  assert.deepEqual(initial, ['job-<one>', 'source', '3', 'interactive', 'test-model',
-    'completed', '00:12', '28/10/2026, 17:52:17', '2']);
+  assert.deepEqual(initial, ['source', '3', 'test-model', '00:12', 'job-<one>', 'interactive',
+    'completed', '28/10/2026, 17:52:17', '2']);
   assert.deepEqual(id('history-body').rows[0].cells.map((td, i) => td.className === 'compact' ? i : null)
-    .filter(i => i != null), [0, 7, 8]);
+    .filter(i => i != null), [4, 7, 8]);
 
   // (i) One duration format, shared with the Python helper through a fixture.
   for (const [value, expected] of durationCases)
@@ -245,7 +423,8 @@ const durationCases = JSON.parse(
   assert.equal(context.reloaded, undefined);
 
   // Real sorting click cycle, including reset to the original numeric-weight order.
-  const weightHead = id('sources-table').querySelectorAll('thead th[data-sort-key]')[3];
+  const weightHead = id('sources-table').querySelectorAll('thead th[data-sort-key]')
+    .find(th => th.getAttribute('data-sort-key') === 'weight');
   await weightHead.querySelector('button').fire('click');
   assert.deepEqual(id('sources-body').rows.map(tr => tr.cells[0].textContent),
     ['weight-10', 'weight-2', 'weight-1-a', 'weight-1-b', 'unknown']);
@@ -306,8 +485,9 @@ const durationCases = JSON.parse(
   })});
   await page.observerCallbacks[0]([{isIntersecting: true}]);
   assert.equal(id('history-body').rows.length, 3);
-  assert.deepEqual(id('history-body').rows[1].cells.map(td => td.textContent).slice(1), initial.slice(1));
-  assert.equal(id('history-body').rows[2].cells[6].textContent, '—');
+  assert.deepEqual(id('history-body').rows[1].cells.map(td => td.textContent).filter((_, i) => i !== 4),
+    initial.filter((_, i) => i !== 4));
+  assert.equal(id('history-body').rows[2].cells[3].textContent, '—');
   assert.equal(id('history-sentinel').dataset.cursor, '');
   assert.equal(id('history-error').textContent, '');
   assert.equal(id('history-error').hidden, true);
@@ -365,18 +545,11 @@ const durationCases = JSON.parse(
   pending.shift()({ok: true, json: async () => ({weight: 7})}); await tick();
   assert.equal(weightForm.querySelector('.weight-feedback').textContent, 'Saved');
 
-  const admission = document.querySelector('.admission-form').elements.admission;
-  admission.value = 'true'; await admission.fire('change');
-  assert.equal(sent[3].body.allowed, true);
-  pending.shift()({ok: true, json: async () => ({admission_allowed: true})}); await tick();
-  const enabled = document.querySelector('.enabled-form').elements.enabled;
-  enabled.value = 'false'; await enabled.fire('change');
-  assert.equal(sent[4].body.enabled, false);
-  pending.shift()({ok: true, json: async () => ({enabled: false})}); await tick();
+  await switchRegressions();
 
   const button = document.querySelector('.bulk-action'), clicking = button.fire('click');
-  assert.deepEqual(sent[5].body, {confirm: true});
-  assert.match(sent[5].url, /queued\/cancel$/);
+  assert.deepEqual(sent[3].body, {confirm: true});
+  assert.match(sent[3].url, /queued\/cancel$/);
   pending.shift()({ok: true, json: async () => ({cancelled: 2})}); await clicking;
   assert.equal(button.parentElement.querySelector('.bulk-feedback').textContent, '2 changed');
 
