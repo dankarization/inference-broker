@@ -12,6 +12,7 @@ import re
 import sqlite3
 import threading
 import time
+import traceback
 import tempfile
 import uuid
 from pathlib import Path
@@ -320,6 +321,7 @@ class Broker:
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
         self.completed = threading.Condition(self.lock)
+        self._dispatcher = None
         self._health_cache = {
             "status": "starting", "resource": "mainpc-gpu", "queue_depth": 0,
             "active_job_id": None, "timestamp": self.clock(),
@@ -3028,6 +3030,16 @@ class Broker:
             status["blocked_job_id"] = fence["job_id"]
             if status["active_job_id"] is None:
                 status["status"] = "blocked"
+        dispatcher = self._dispatcher
+        status["dispatcher"] = (dispatcher.snapshot() if dispatcher is not None else {
+            "state": "disabled", "alive": False, "restart_required": False,
+        })
+        if status["dispatcher"]["state"] != "disabled" and (
+            not status["dispatcher"]["alive"]
+            or status["dispatcher"]["state"] != "running"
+        ):
+            status["queue_status"] = status["status"]
+            status["status"] = "degraded"
         return status
 
 
@@ -3037,7 +3049,9 @@ class Dispatcher(threading.Thread):
         allowed_sources: frozenset[str] | None = None,
         policy: SourcePolicy | None = None,
     ):
-        super().__init__(daemon=True)
+        super().__init__(daemon=True, name="broker-dispatcher")
+        if broker._dispatcher is not None:
+            raise RuntimeError("dispatcher already registered; controlled broker restart required")
         self.broker, self.interval, self.allowed_sources, self.policy, self.stop_event = (
             broker,
             interval,
@@ -3046,6 +3060,27 @@ class Dispatcher(threading.Thread):
             threading.Event(),
         )
         self.drain_event = threading.Event()
+        # Immutable replacement snapshots keep health independent of SQLite and
+        # of the mutex held by a failing transaction. No payloads/exc messages.
+        self._lifecycle = {
+            "state": "starting", "phase": "starting", "changed_at": time.time(),
+            "restart_required": False,
+        }
+        broker._dispatcher = self
+
+    def snapshot(self) -> dict:
+        status = dict(self._lifecycle)
+        status["alive"] = self.is_alive()
+        # Supervise actual liveness, not the admissions-updated DB cache.
+        if not status["alive"] and status["state"] == "running":
+            status.update(state="stopped", restart_required=True)
+        return status
+
+    def _phase(self, phase: str) -> None:
+        self._lifecycle = {
+            "state": "running", "phase": phase, "changed_at": time.time(),
+            "restart_required": False,
+        }
 
     def drain(self) -> None:
         """Stop new claims while the in-flight remote execution finishes.
@@ -3058,18 +3093,67 @@ class Dispatcher(threading.Thread):
         self.drain_event.set()
 
     def run(self):
+        diagnostic = None
+        try:
+            self._phase("starting")
+            self._run_loop()
+        except BaseException as error:
+            # No loop retry/replacement: a claim/backend outcome may be unknown.
+            # Latch before optional diagnostics; never use the failing DB here.
+            failure = {
+                "state": "failed", "phase": self._lifecycle["phase"],
+                "changed_at": time.time(), "restart_required": True,
+                "error_type": type(error).__name__,
+            }
+            self._lifecycle = failure
+            self.stop_event.set()
+            try:
+                # Locations only; do not read source lines, exception text or locals.
+                frames = [
+                    {"file": Path(frame.f_code.co_filename).name, "line": line,
+                     "function": frame.f_code.co_name}
+                    for frame, line in traceback.walk_tb(error.__traceback__)
+                ]
+                diagnostic = json.dumps({
+                    "event": "dispatcher.failed", **failure, "frames": frames,
+                }, sort_keys=True)
+            except BaseException:
+                # Even formatting failure must not escape with private context.
+                diagnostic = '{"event":"dispatcher.failed","diagnostic":"unavailable"}'
+        else:
+            self._lifecycle = {
+                "state": "stopped", "phase": "stopped", "changed_at": time.time(),
+                "restart_required": True,
+            }
+        # Outside the private exception context. Stdlib handleError may print a
+        # sink failure itself, even when Logger.error does not raise. Emitting
+        # inside except would chain the original private exception into stderr.
+        if diagnostic is not None:
+            try:
+                LOGGER.error(diagnostic)
+            except BaseException:
+                # Custom handlers may raise instead of using handleError.
+                # Do not trigger threading.excepthook or a second broken sink.
+                pass
+
+    def _run_loop(self):
         while not self.stop_event.is_set():
             # With a runtime policy, the effective allowlist and weights come
             # from the reloaded policy file; without one, the env allowlist is
             # used with global FIFO ordering.
             policy = self.policy
             allowed = self.allowed_sources
+            self._phase("policy")
             if policy is not None:
                 enabled = policy.enabled_sources()
                 allowed = enabled if enabled else frozenset()
+            self._phase("recover")
             self.broker.recover()
+            self._phase("checkpoint")
             self.broker.storage.maybe_checkpoint()
+            self._phase("maintenance")
             self.broker.storage.maybe_maintain()
+            self._phase("dispatch")
             if self.drain_event.is_set():
                 # One-shot drain: the first loop that finds no in-flight attempt
                 # resumes claims instead of waiting for a process restart.  A
@@ -3083,5 +3167,6 @@ class Dispatcher(threading.Thread):
                     )
             else:
                 self.broker.dispatch_once(allowed, policy)
+            self._phase("wait")
             self.stop_event.wait(self.interval)
 

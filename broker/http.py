@@ -597,7 +597,9 @@ def serve(broker, host="127.0.0.1", port=8088, policy=None, storage_token=None, 
             elif path == "/v1/nextcloud/priority":
                 # Legacy discovery endpoint; the external prioritizer is retired.
                 self._json(200, dict(schema="nextcloud-priority-55852-v2", enabled=False))
-            elif path == "/healthz": self._json(200, broker.health())
+            elif path == "/healthz":
+                health = broker.health()
+                self._json(503 if health["status"] == "degraded" else 200, health)
             elif path == "/v1/metrics": self._json(200, broker.metrics())
             elif path == "/v1/storage/health": self._json(200, broker.storage_health())
             elif path == "/v1/analytics":
