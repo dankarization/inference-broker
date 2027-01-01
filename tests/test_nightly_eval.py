@@ -124,7 +124,7 @@ class NightlyTests(unittest.TestCase):
         from broker.syncopia_summary import MODELS as SUMMARY_MODELS
         # Dedicated summaries are additive; retain the original catalogue hash.
         added_profiles = {'openclaw-deepseek-ocr', 'openclaw-glm-ocr', 'openclaw-qwen4',
-                          'openclaw-qwen4-longprobe-v1', 'openclaw-strata-qwen4', 'nextcloud-eval-strata-64k-v1',
+                          'openclaw-qwen4-longprobe-v1', 'openclaw-strata-qwen4',
                           'inkling-llamacpp-v1',
                           'openclaw-inkling-llamacpp-v1'} | set(SUMMARY_MODELS)
         old = {k: {field: value for field, value in asdict(v).items() if field not in added_fields}

@@ -1037,8 +1037,7 @@ class Broker:
             if source == "nextcloud":
                 if self.source_policy is None or source not in self.source_policy.snapshot()["sources"]:
                     raise SourceAdmissionBlocked(source)
-                if profile in {"nextcloud-eval-qwen", "nextcloud-verify-gemma26", QWEN64_PROFILE,
-                               strata.NEXTCLOUD_PROFILE}:
+                if profile in {"nextcloud-eval-qwen", "nextcloud-verify-gemma26", QWEN64_PROFILE}:
                     outstanding = self.db.execute(
                         "SELECT coalesce(sum(input_bytes),0) FROM jobs WHERE source='nextcloud' "
                         "AND state IN ('queued','running','cancel_requested')"
@@ -1282,9 +1281,6 @@ class Broker:
             )
         if job.get("profile") == QWEN64_PROFILE:
             result["request_contract"] = {**QWEN64_CONTRACT, "options": dict(QWEN64_CONTRACT["options"])}
-        if job.get("profile") == strata.NEXTCLOUD_PROFILE:
-            result["request_contract"] = {**strata.NEXTCLOUD_CONTRACT,
-                "options": dict(strata.NEXTCLOUD_CONTRACT["options"])}
         if job.get("profile") == "nextcloud-verify-gemma26":
             result["request_contract"] = {**GEMMA26_CONTRACT,
                 "options": dict(GEMMA26_CONTRACT["options"])}
@@ -1316,8 +1312,12 @@ class Broker:
         if isinstance(raw, dict):
             if job.get("profile") == QWEN64_PROFILE:
                 result["execution_evidence"] = project_qwen64_evidence(raw.get("_broker_execution_evidence"))
-            if job.get("profile") == strata.NEXTCLOUD_PROFILE:
-                result["execution_evidence"] = strata.project(raw.get("_broker_execution_evidence"))
+                proof = strata.project(raw.get("_broker_execution_evidence"))
+                if proof is not None:
+                    # Strata answered this one: say so in both places.
+                    result["execution_evidence"] = proof
+                    result["request_contract"] = {**strata.NEXTCLOUD_CONTRACT,
+                        "options": dict(strata.NEXTCLOUD_CONTRACT["options"])}
             # Scalars only: malformed nested values must never tunnel reasoning
             # or raw errors through an otherwise allowlisted result field.
             projected = {}
@@ -1379,7 +1379,7 @@ class Broker:
             data.pop("nextcloud_priority", None)
         for field in LEGACY_HIDDEN_STORAGE_FIELDS:
             data.pop(field, None)
-        if data["source"] in {"pilot-mainpc", nightly_eval.SOURCE} or data["profile"] in {QWEN64_PROFILE, strata.NEXTCLOUD_PROFILE, voice.voice_cpu.PROFILE}:
+        if data["source"] in {"pilot-mainpc", nightly_eval.SOURCE} or data["profile"] in {QWEN64_PROFILE, voice.voice_cpu.PROFILE}:
             # Exact durable client correlation survives terminal payload cleanup.
             data["input_hash"] = row["input_hash"]
             data["input_bytes"] = row["input_bytes"]
@@ -2591,10 +2591,11 @@ class Broker:
             time.sleep(0.25)
         payload = json.loads(row["payload"])
         options = {"num_predict": profile.max_output, **payload.get("options", {})}
-        result = self.strata.run(row["kind"], {**payload, "model": profile.model, "options": options},
-                                 profile.request_timeout_seconds)
-        if row["profile"] == strata.NEXTCLOUD_PROFILE:
-            result["_broker_execution_evidence"] = strata.evidence(self.strata.status(), self.clock())
+        request = {**payload, "model": profile.model, "options": options}
+        if row["profile"] != QWEN64_PROFILE:
+            return self.strata.run(row["kind"], request, profile.request_timeout_seconds)
+        result = self.strata.describe(request, profile.request_timeout_seconds)
+        result["_broker_execution_evidence"] = strata.evidence(self.strata.status(), self.clock())
         return result
 
     def set_executor_fence(self, request_id, job_id):

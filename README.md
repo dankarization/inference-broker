@@ -155,6 +155,11 @@ The old file is only read. Point `BROKER_DB` at the new one.
 `/openclaw` route: text, images, tools and JSON output. The broker unloads Ollama
 before a Strata job and Strata before any other GPU job.
 
+`BROKER_STRATA_NEXTCLOUD=true` runs the `nextcloud-eval-qwen-64k-v1` lane there
+too, including jobs already queued. Each result then carries the Strata contract
+and the model, engine and context the server reported. If foreign words get into
+a Russian description, the broker asks once more.
+
 ### API and optional contracts
 
 - [HTTP API](docs/API.md): `POST /v1/jobs` returns durable HTTP 202 admission;

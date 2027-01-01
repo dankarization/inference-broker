@@ -6,9 +6,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from broker.profiles import PROFILES
+from broker.qwen_budget import PROFILE as QWEN64_PROFILE
 from broker.service import Broker, SourcePolicy
-from broker.strata import (NEXTCLOUD_CONTRACT, NEXTCLOUD_PROFILE, SERVER_MODEL, StrataError, StrataHTTP,
-                           from_openai, to_openai)
+from broker.strata import (NEXTCLOUD_CONTRACT, SERVER_MODEL, StrataError, StrataHTTP,
+                           from_openai, stray_words, take_nextcloud, to_openai)
 from test_broker import FakeOllama, FakeWol
 
 MODEL = PROFILES["openclaw-strata-qwen4"].model
@@ -70,6 +71,7 @@ class QueueTests(unittest.TestCase):
     def setUp(self):
         test = self
         self.log, self.loaded, self.status, self.model = [], False, 200, SERVER_MODEL
+        self.texts = []
 
         class Server(BaseHTTPRequestHandler):
             def reply(self, value, status=200):
@@ -88,7 +90,8 @@ class QueueTests(unittest.TestCase):
                 test.log.append(("strata", self.path, self.headers["Authorization"]))
                 test.loaded = self.path != "/v1/unload"
                 test.body = body
-                self.reply(answer(), test.status)
+                text = test.texts.pop(0) if test.texts and self.path != "/v1/unload" else "hi"
+                self.reply(answer(content=text), test.status)
 
             def log_message(self, *_):
                 pass
@@ -125,11 +128,13 @@ class QueueTests(unittest.TestCase):
         self.assertLess(unload, next(i for i, item in enumerate(self.log) if item[0] == "run"))
 
     def nextcloud(self, **changes):
+        self.addCleanup(PROFILES.__setitem__, QWEN64_PROFILE, PROFILES[QWEN64_PROFILE])
+        take_nextcloud()
         path = Path(self.broker.database).with_name("sources.json")
         path.write_text(json.dumps({"version": 1, "sources": {"nextcloud": {
             "enabled": True, "admission_allowed": True, "weight": 1}}}), encoding="utf-8")
         self.broker.source_policy = SourcePolicy(path)
-        job = self.broker.submit(NEXTCLOUD_PROFILE, "generate", {
+        job = self.broker.submit(QWEN64_PROFILE, "generate", {
             "prompt": "describe", "images": [PNG], "think": True, "stream": False,
             "options": dict(NEXTCLOUD_CONTRACT["options"]), **changes},
             source="nextcloud", source_item_id="1", external_id="1")
@@ -137,8 +142,10 @@ class QueueTests(unittest.TestCase):
         return self.broker.nextcloud_projection(self.broker.status(job["id"]))
 
     def test_nextcloud_answer_names_the_model_that_ran(self):
+        self.texts = ["Стена."]
         job = self.nextcloud()
-        self.assertEqual((job["state"], job["result"]["response"]), ("completed", "hi"))
+        self.assertEqual((job["state"], job["result"]["response"]), ("completed", "Стена."))
+        self.assertEqual(self.body["messages"][0], {"role": "system", "content": NEXTCLOUD_CONTRACT["system"]})
         self.assertEqual(job["request_contract"], NEXTCLOUD_CONTRACT)
         proof = job["execution_evidence"]
         self.assertEqual((proof["server_model"], proof["engine"], proof["context_length"]),
@@ -146,6 +153,21 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.body["chat_template_kwargs"], {"enable_thinking": True})
         with self.assertRaises(ValueError):
             self.nextcloud(options={"num_ctx": 1, "num_predict": 1, "temperature": 0})
+
+    def test_foreign_words_are_asked_about_once(self):
+        asked = lambda: sum(item[:2] == ("strata", "/v1/chat/completions") for item in self.log)
+        self.texts = ["Слева emergence стены, 推测ительно.", "Слева край стены.", "never used"]
+        self.assertEqual(self.nextcloud()["result"]["response"], "Слева край стены.")
+        self.assertIn("emergence, 推测", self.body["messages"][0]["content"])
+        self.assertEqual(asked(), 2)
+
+    def test_a_worse_second_answer_is_dropped(self):
+        self.texts = ["Слева tilt.", "Слева tilt и chair."]
+        self.assertEqual(self.nextcloud()["result"]["response"], "Слева tilt.")
+
+    def test_quotes_keys_and_prompt_words_are_not_foreign(self):
+        text = '{"summary_ru": "Надпись «sale», HP 250g, кадр pts."}'
+        self.assertEqual(stray_words(text, "index/pts"), [])
 
     def test_nextcloud_rejects_an_answer_from_another_model(self):
         self.model = "something-else"

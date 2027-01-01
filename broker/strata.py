@@ -7,25 +7,35 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
+
+from .profiles import PROFILES
+from .qwen_budget import PROFILE as QWEN64_PROFILE
 
 EXECUTOR = "strata"
 SAMPLING = {"temperature", "top_p", "top_k", "min_p", "seed", "stop",
             "presence_penalty", "frequency_penalty"}
 LOAD_SECONDS = 600
 
-# Nextcloud records which model produced each answer, so its lane is pinned.
-NEXTCLOUD_PROFILE = "nextcloud-eval-strata-64k-v1"
+# With BROKER_STRATA_NEXTCLOUD=true the Nextcloud image lane runs here, including
+# jobs already queued: the request is the same. The archive records which model
+# produced each answer, so the evidence below goes with every result.
 SERVER_MODEL = "qwen4-35b-a3b-ud-q4_k_m"
 NEXTCLOUD_CONTRACT = {
-    "schema": NEXTCLOUD_PROFILE, "model": "strata/qwen4-35b-a3b-ud-q4_k_m-tools",
+    "schema": "nextcloud-eval-strata-64k-v1", "model": "strata/qwen4-35b-a3b-ud-q4_k_m-tools",
     # sha256 over the sha256 of each GGUF part, one hex digest per line.
     "model_digest": "sha256:401a41f7f93f2152dd0a5b36676db44922f87a94abfb73c3d447934f343ed9cc",
     "quantization": "UD-Q4_K_M", "think": True,
     "options": {"num_ctx": 65536, "num_predict": 16384, "temperature": 0},
     "keep_alive": 300, "stream": False, "request_timeout_seconds": 1800,
+    # The model slips foreign words into Russian text and rounds timestamps.
+    "system": "Пиши описания только на русском языке, без слов, букв и иероглифов других языков. "
+              "Исключение: ключи JSON и текст, который дословно виден на изображении, — его бери в кавычки «». "
+              "Числа index и pts копируй из FRAME_MANIFEST точно, не округляя.",
 }
 EVIDENCE_SCHEMA = "nextcloud-strata-execution-v1"
 
@@ -127,6 +137,20 @@ def from_openai(kind: str, model: str, answer: dict, seconds: float) -> dict:
     return result
 
 
+def take_nextcloud() -> None:
+    """Point the existing lane at Strata; called once at startup."""
+    PROFILES[QWEN64_PROFILE] = replace(
+        PROFILES[QWEN64_PROFILE], model=NEXTCLOUD_CONTRACT["model"], executor=EXECUTOR)
+
+
+def stray_words(text: str, prompt: str) -> list[str]:
+    """Words of another language in a Russian description, apart from quotations."""
+    plain = re.sub(r"«[^»]*»|\\?\"[a-z_]+\\?\"\s*:", " ", text)
+    known = set(re.findall(r"[a-z]+", prompt))
+    found = re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+|(?<![A-Za-z0-9])[a-z]{3,}(?![A-Za-z0-9])", plain)
+    return sorted({word for word in found if word not in known})
+
+
 def evidence(status: dict, sampled_at: float) -> dict:
     """What the server said it was running right after the answer."""
     context = status.get("context")
@@ -192,3 +216,17 @@ class StrataHTTP:
         started = time.monotonic()
         answer = self._call("/v1/chat/completions", to_openai(kind, request), timeout)
         return from_openai(kind, request["model"], answer, time.monotonic() - started)
+
+    def describe(self, request: dict, timeout: float) -> dict:
+        """One Nextcloud answer; asks once more when foreign words got in."""
+        system, started = NEXTCLOUD_CONTRACT["system"], time.monotonic()
+        first = self.run("generate", {**request, "system": system}, timeout)
+        stray = stray_words(first["response"], request["prompt"])
+        left = timeout - (time.monotonic() - started)
+        if not stray or left < 60:
+            return first
+        system += " В прошлом ответе были чужие слова, обойдись без них: " + ", ".join(stray[:20])
+        second = self.run("generate", {**request, "system": system}, left)
+        better = (second["done_reason"] == "stop"
+                  and len(stray_words(second["response"], request["prompt"])) < len(stray))
+        return second if better else first
