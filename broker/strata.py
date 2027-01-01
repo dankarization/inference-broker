@@ -16,6 +16,19 @@ SAMPLING = {"temperature", "top_p", "top_k", "min_p", "seed", "stop",
             "presence_penalty", "frequency_penalty"}
 LOAD_SECONDS = 600
 
+# Nextcloud records which model produced each answer, so its lane is pinned.
+NEXTCLOUD_PROFILE = "nextcloud-eval-strata-64k-v1"
+SERVER_MODEL = "qwen4-35b-a3b-ud-q4_k_m"
+NEXTCLOUD_CONTRACT = {
+    "schema": NEXTCLOUD_PROFILE, "model": "strata/qwen4-35b-a3b-ud-q4_k_m-tools",
+    # sha256 over the sha256 of each GGUF part, one hex digest per line.
+    "model_digest": "sha256:401a41f7f93f2152dd0a5b36676db44922f87a94abfb73c3d447934f343ed9cc",
+    "quantization": "UD-Q4_K_M", "think": True,
+    "options": {"num_ctx": 65536, "num_predict": 16384, "temperature": 0},
+    "keep_alive": 300, "stream": False, "request_timeout_seconds": 1800,
+}
+EVIDENCE_SCHEMA = "nextcloud-strata-execution-v1"
+
 
 class StrataError(RuntimeError):
     """Strata refused the request or sent something that is not an answer."""
@@ -114,6 +127,32 @@ def from_openai(kind: str, model: str, answer: dict, seconds: float) -> dict:
     return result
 
 
+def evidence(status: dict, sampled_at: float) -> dict:
+    """What the server said it was running right after the answer."""
+    context = status.get("context")
+    found = {"schema": EVIDENCE_SCHEMA, "server_model": status.get("model"),
+             "engine": status.get("engine"), "loaded": status.get("loaded"),
+             "context_length": context.get("native") if isinstance(context, dict) else None,
+             "sampled_at": sampled_at}
+    if project(found) is None:
+        raise StrataError("Strata runs another model or context than the contract")
+    return found
+
+
+def project(value) -> dict | None:
+    """The public form of stored evidence; None when any part is off."""
+    if (not isinstance(value, dict) or value.get("schema") != EVIDENCE_SCHEMA
+            or value.get("server_model") != SERVER_MODEL or value.get("loaded") is not True
+            or value.get("context_length") != NEXTCLOUD_CONTRACT["options"]["num_ctx"]
+            or not isinstance(value.get("engine"), str) or not 0 < len(value["engine"]) <= 40
+            or type(value.get("sampled_at")) not in (int, float) or not 0 < value["sampled_at"] < 1e11):
+        return None
+    return {**{key: value[key] for key in ("schema", "server_model", "engine", "loaded",
+                                           "context_length", "sampled_at")},
+            **{key: NEXTCLOUD_CONTRACT[key] for key in ("model", "model_digest", "think")},
+            "options": dict(NEXTCLOUD_CONTRACT["options"])}
+
+
 class StrataHTTP:
     def __init__(self, url: str, token: str):
         self.url, self.token = url.rstrip("/"), token
@@ -131,6 +170,9 @@ class StrataHTTP:
         if not isinstance(value, dict):
             raise StrataError("Strata answer is malformed")
         return value
+
+    def status(self) -> dict:
+        return self._call("/v1/status")
 
     def loaded(self) -> bool:
         return self._call("/health").get("loaded") is not False

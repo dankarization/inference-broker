@@ -6,8 +6,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from broker.profiles import PROFILES
-from broker.service import Broker
-from broker.strata import StrataError, StrataHTTP, from_openai, to_openai
+from broker.service import Broker, SourcePolicy
+from broker.strata import (NEXTCLOUD_CONTRACT, NEXTCLOUD_PROFILE, SERVER_MODEL, StrataError, StrataHTTP,
+                           from_openai, to_openai)
 from test_broker import FakeOllama, FakeWol
 
 MODEL = PROFILES["openclaw-strata-qwen4"].model
@@ -68,7 +69,7 @@ class TranslationTests(unittest.TestCase):
 class QueueTests(unittest.TestCase):
     def setUp(self):
         test = self
-        self.log, self.loaded, self.status = [], False, 200
+        self.log, self.loaded, self.status, self.model = [], False, 200, SERVER_MODEL
 
         class Server(BaseHTTPRequestHandler):
             def reply(self, value, status=200):
@@ -79,7 +80,8 @@ class QueueTests(unittest.TestCase):
                 self.wfile.write(body)
 
             def do_GET(self):
-                self.reply({"loaded": test.loaded})
+                self.reply({"loaded": test.loaded, "model": test.model, "engine": "0.1.100",
+                            "context": {"native": 65536}})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -121,6 +123,33 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.loaded)
         unload = self.log.index(("strata", "/v1/unload", "Bearer secret"))
         self.assertLess(unload, next(i for i, item in enumerate(self.log) if item[0] == "run"))
+
+    def nextcloud(self, **changes):
+        path = Path(self.broker.database).with_name("sources.json")
+        path.write_text(json.dumps({"version": 1, "sources": {"nextcloud": {
+            "enabled": True, "admission_allowed": True, "weight": 1}}}), encoding="utf-8")
+        self.broker.source_policy = SourcePolicy(path)
+        job = self.broker.submit(NEXTCLOUD_PROFILE, "generate", {
+            "prompt": "describe", "images": [PNG], "think": True, "stream": False,
+            "options": dict(NEXTCLOUD_CONTRACT["options"]), **changes},
+            source="nextcloud", source_item_id="1", external_id="1")
+        self.assertTrue(self.broker.dispatch_once(frozenset({"nextcloud"}), self.broker.source_policy))
+        return self.broker.nextcloud_projection(self.broker.status(job["id"]))
+
+    def test_nextcloud_answer_names_the_model_that_ran(self):
+        job = self.nextcloud()
+        self.assertEqual((job["state"], job["result"]["response"]), ("completed", "hi"))
+        self.assertEqual(job["request_contract"], NEXTCLOUD_CONTRACT)
+        proof = job["execution_evidence"]
+        self.assertEqual((proof["server_model"], proof["engine"], proof["context_length"]),
+                         (SERVER_MODEL, "0.1.100", 65536))
+        self.assertEqual(self.body["chat_template_kwargs"], {"enable_thinking": True})
+        with self.assertRaises(ValueError):
+            self.nextcloud(options={"num_ctx": 1, "num_predict": 1, "temperature": 0})
+
+    def test_nextcloud_rejects_an_answer_from_another_model(self):
+        self.model = "something-else"
+        self.assertEqual(self.nextcloud()["state"], "failed")
 
     def test_server_error_fails_the_job(self):
         self.status = 503
