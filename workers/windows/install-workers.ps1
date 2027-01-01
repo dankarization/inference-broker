@@ -37,11 +37,14 @@ function Stop-PortOwner([int]$Port, [string]$Owner) {
 Start-Transcript -Path $Log -Force | Out-Null
 try {
   foreach ($port in $Retire) {
-    if (-not $RetireOwner) { throw 'RetireOwner is required with Retire' }
-    Get-ScheduledTask | Where-Object {
-      $_.State -ne 'Disabled' -and (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ') -match $RetireOwner
-    } | ForEach-Object { "disabling task $($_.TaskPath)$($_.TaskName)"; $_ | Disable-ScheduledTask | Out-Null }
-    Stop-PortOwner $port $RetireOwner
+    # A leftover that will not go must not keep the workers from being installed.
+    try {
+      if (-not $RetireOwner) { throw 'RetireOwner is required with Retire' }
+      Get-ScheduledTask | Where-Object {
+        $_.State -ne 'Disabled' -and (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ') -match $RetireOwner
+      } | ForEach-Object { "disabling task $($_.TaskPath)$($_.TaskName)"; $_ | Disable-ScheduledTask | Out-Null }
+      Stop-PortOwner $port $RetireOwner
+    } catch { "NOT RETIRED port ${port}: $_" }
   }
   foreach ($w in (Get-Content -Raw -Encoding UTF8 $Workers | ConvertFrom-Json)) {
     $existing = Get-ScheduledTask -TaskName $w.Task -ErrorAction SilentlyContinue
