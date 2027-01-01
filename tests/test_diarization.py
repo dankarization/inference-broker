@@ -13,6 +13,7 @@ from broker import diarization_contract as d, voice, voice_gpu
 from broker.service import Broker, SourcePolicy
 from broker.profiles import PROFILES, VOICE_PROFILE_NAMES
 from tests.test_batch_scheduler import FakeOllama, FakeWol, MutableClock
+from support import TEXT, chat
 
 AUDIO = b'fLaC synthetic fixture'
 SHA = hashlib.sha256(AUDIO).hexdigest()
@@ -147,7 +148,7 @@ class DiarizationQueueTests(unittest.TestCase):
         self.assertEqual(self.broker.status(job['id'])['state'],'completed')
         fence=self.broker.executor_fence()
         self.assertIsNotNone(fence)
-        self.broker.submit('interactive','generate',dict(prompt='waiting'))
+        self.broker.submit(TEXT,'chat',chat('waiting'))
         with patch.object(voice_gpu,'worker',return_value=state):
             self.assertFalse(self.broker.dispatch_once())
         self.assertEqual(self.broker.executor_fence(),fence)

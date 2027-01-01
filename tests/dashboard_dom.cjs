@@ -93,7 +93,7 @@ function parseHTML(html) {
 
 const stamp = Date.now() / 1000;
 const history = (id, turn = 12.25) => ({
-  id, source: 'source', weight: 3, profile: 'interactive', model: 'test-model', state: turn == null ? 'cancelled' : 'completed',
+  id, source: 'source', weight: 3, profile: 'openclaw-glm-ocr', model: 'test-model', state: turn == null ? 'cancelled' : 'completed',
   model_turn_display: turn == null ? '—' : '00:12', model_turn_seconds: turn,
   finished: stamp, finished_display: '28/10/2026, 17:52:17', attempt_count: 2
 });
@@ -111,7 +111,7 @@ const fixture = {
   overall: {states: {completed: 0}, completed_last_hour: 0, completed_last_24_hours: 0},
   history: [history('job-<one>')],
   forecast: {current_model: 'model', contingency: '<contingent>', next_selections: [
-    {job_id: 'next', source: 'source', profile: 'interactive', model: 'test-model',
+    {job_id: 'next', source: 'source', profile: 'openclaw-glm-ocr', model: 'test-model',
       weight: 1, mode: 'weight_priority', reason: 'lowest weight', wait_seconds: 150.2}
   ]}
 };
@@ -363,7 +363,7 @@ const durationCases = JSON.parse(
   assert.equal(id('active-body').rows[0].cells[5].title, '2026-08-29T08:30:00Z (epoch 1787992200)');
   assert.equal(id('active-body').rows[0].cells[6].textContent, '—');
   assert.equal(id('forecast-body').rows[0].cells[2].textContent, 'test-model');
-  assert.equal(id('forecast-body').rows[0].cells[4].textContent, 'interactive');
+  assert.equal(id('forecast-body').rows[0].cells[4].textContent, 'openclaw-glm-ocr');
   assert.equal(id('forecast-body').rows[0].cells[7].textContent, '02:30');
   assert.equal(id('forecast-body').rows[0].cells[7].getAttribute('data-sort-value'), '150.2');
   assert.equal(id('contingency').parentElement.hidden, false);
@@ -402,7 +402,7 @@ const durationCases = JSON.parse(
   assert.equal(allSources.id('forecast-body').rows[0].cells[3].textContent, 'next');
 
   const initial = id('history-body').rows[0].cells.map(td => td.textContent);
-  assert.deepEqual(initial, ['source', '3', 'test-model', '00:12', 'job-<one>', 'interactive',
+  assert.deepEqual(initial, ['source', '3', 'test-model', '00:12', 'job-<one>', 'openclaw-glm-ocr',
     'completed', '28/10/2026, 17:52:17', '2']);
   assert.deepEqual(id('history-body').rows[0].cells.map((td, i) => td.className === 'compact' ? i : null)
     .filter(i => i != null), [4, 7, 8]);

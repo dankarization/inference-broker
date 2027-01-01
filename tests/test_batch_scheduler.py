@@ -8,7 +8,9 @@ from urllib.request import urlopen
 
 from broker.compat import submit as compatibility_submit
 from broker.http import serve
+from broker.qwen_budget import PROFILE as QWEN64
 from broker.service import Broker, SourcePolicy, SCHEDULING_HORIZON_SECONDS
+from support import OCR, OCR_MODEL, TEXT, chat, resident
 
 
 class MutableClock:
@@ -37,9 +39,9 @@ class FakeOllama:
         self.execution_seconds = execution_seconds
         self.loaded = list(loaded or [])
 
-    def ps(self):
+    def ps(self, **_):
         self.calls.append("ps")
-        return {"models": [{"name": name, "size_vram": 1} for name in self.loaded]}
+        return {"models": [resident(name) for name in self.loaded]}
 
     def is_ready(self, model):
         self.calls.append(("ready", model))
@@ -84,19 +86,8 @@ class TimeBatchSchedulerTests(unittest.TestCase):
         self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
         return SourcePolicy(path)
 
-    @staticmethod
-    def olya_payload(prompt):
-        return {
-            "prompt": prompt,
-            "images": ["aGVsbG8="],
-            "format": {"type": "object"},
-        }
-
     def submit_olya(self, broker, prompt):
-        job = broker.submit(
-            "olya-vision-gemma", "generate", self.olya_payload(prompt),
-            source="olya-vision",
-        )
+        job = broker.submit(OCR, "chat", chat(prompt), source="olya-vision")
         self.clock.advance(1)
         return job["id"]
 
@@ -158,14 +149,14 @@ class TimeBatchSchedulerTests(unittest.TestCase):
             if event["event_type"] == "scheduler.selected"
         ]
         models = [
-            "gemma4:12b" if job_id in olya else "nemotron3:33b" for job_id in selected
+            OCR_MODEL if job_id in olya else "nemotron3:33b" for job_id in selected
         ]
-        self.assertEqual(models, ["gemma4:12b"] * 14 + ["nemotron3:33b"] * 2)
-        self.assertEqual(len(self.load_calls("gemma4:12b")), 1)
+        self.assertEqual(models, [OCR_MODEL] * 14 + ["nemotron3:33b"] * 2)
+        self.assertEqual(len(self.load_calls(OCR_MODEL)), 1)
         self.assertEqual(len(self.load_calls("nemotron3:33b")), 1)
         self.assertEqual(
             [call[1] for call in self.calls if isinstance(call, tuple) and call[0] == "unload"],
-            ["gemma4:12b"],
+            [OCR_MODEL],
         )
 
     def test_non_preemptive_job_charges_the_full_boundary_overrun(self):
@@ -196,7 +187,7 @@ class TimeBatchSchedulerTests(unittest.TestCase):
                                           "olya-vision": {"weight": 1}})
                     broker.source_policy = policy
                     def qwen(source, token):
-                        job_id = broker.submit("nextcloud-eval-qwen", "generate",
+                        job_id = broker.submit(QWEN64, "generate",
                             {"prompt": token, "images": ["aGVsbG8="], "think": True},
                             source=source, external_id=token, source_item_id=token)["id"]
                         self.clock.advance(1)
@@ -219,14 +210,10 @@ class TimeBatchSchedulerTests(unittest.TestCase):
                             broker.cancel(active)
                         self.clock.advance(1)
                         if same_model:
-                            lower = broker.submit("olya-vision-qwen", "generate",
-                                self.olya_payload("new"), source="olya-vision")["id"]
-                            # This profile targets the current qwen model.
-                            self.assertEqual(broker.status(lower)["profile"], "olya-vision-qwen")
+                            lower = broker.submit(OCR, "chat", chat("new"), model="qwen3-vl:30b",
+                                                  source="olya-vision")["id"]
                         else:
-                            lower = broker.submit("openclaw-gemma4", "chat",
-                                {"messages": [{"role": "user", "content": "new"}]},
-                                source="openclaw")["id"]
+                            lower = broker.submit(OCR, "chat", chat("new"), source="openclaw")["id"]
                         before = broker.status(active)
                         forecast = broker.forecast(policy)["next_selections"]
                         ids = [row["job_id"] for row in forecast]
@@ -278,11 +265,11 @@ class TimeBatchSchedulerTests(unittest.TestCase):
         policy = self.policy({"nextcloud": {"weight": 7}, "olya-vision": {"weight": 1}})
         broker.source_policy = policy
         for i in range(8):
-            broker.submit("nextcloud-eval-qwen", "generate",
+            broker.submit(QWEN64, "generate",
                 {"prompt": str(i), "images": ["aGVsbG8="], "think": True},
                 source="nextcloud", external_id=str(i), source_item_id=str(i))
         broker.dispatch_once(policy=policy)
-        lower = broker.submit("olya-vision-qwen", "generate", self.olya_payload("new"),
+        lower = broker.submit(OCR, "chat", chat("new"), model="qwen3-vl:30b",
                               source="olya-vision")["id"]
         forecast = broker.forecast(policy)["next_selections"]
         self.assertEqual(forecast[0]["job_id"], lower)
@@ -295,12 +282,12 @@ class TimeBatchSchedulerTests(unittest.TestCase):
         broker = self.make()
         policy = self.policy({
             "olya-vision": {"enabled": False, "weight": 1},
-            "interactive": {"weight": 2}, "shutterstock-video": {"weight": 7},
+            TEXT: {"weight": 2}, "shutterstock-video": {"weight": 7},
         })
         disabled = self.submit_olya(broker, "disabled")
-        delayed = broker.submit("interactive", "generate", {"prompt": "delayed"})["id"]
+        delayed = broker.submit(TEXT, "chat", chat("delayed"))["id"]
         broker.db.execute("INSERT INTO source_schedules(source,next_allowed) VALUES(?,?)",
-                          ("interactive", self.clock() + 100))
+                          (TEXT, self.clock() + 100))
         broker.db.commit()
         eligible = self.submit_video(broker, "eligible")
         self.assertEqual([r["job_id"] for r in broker.forecast(policy)["next_selections"]], [eligible])
@@ -341,12 +328,12 @@ class TimeBatchSchedulerTests(unittest.TestCase):
         self.assertTrue(disabled_broker.dispatch_once(policy=disabled))
         self.assertEqual(disabled_broker.status(blocked)["state"], "completed")
 
-        def fail_gemma(_kind, request):
-            if request["model"] == "gemma4:12b":
+        def fail_ocr(_kind, request):
+            if request["model"] == OCR_MODEL:
                 raise RuntimeError("synthetic lane failure")
             return 600
 
-        failed_broker = self.make(execution_seconds=fail_gemma)
+        failed_broker = self.make(execution_seconds=fail_ocr)
         failed_policy = self.policy({
             "olya-vision": {"enabled": True, "weight": 1},
             "shutterstock-video": {"enabled": True, "weight": 7},
@@ -372,7 +359,7 @@ class TimeBatchSchedulerTests(unittest.TestCase):
         forecast_ids = [item["job_id"] for item in forecast["next_selections"]]
         self.assertEqual(
             [item["model"] for item in forecast["next_selections"]],
-            ["gemma4:12b"] * 10,
+            [OCR_MODEL] * 10,
         )
         actual = []
         for _ in range(10):
@@ -386,9 +373,9 @@ class TimeBatchSchedulerTests(unittest.TestCase):
 
     def test_forecast_api_and_dashboard_default_to_ten_or_fewer(self):
         broker = self.make()
-        policy = self.policy({"interactive": {"enabled": True, "weight": 1}})
+        policy = self.policy({TEXT: {"enabled": True, "weight": 1}})
         for index in range(12):
-            broker.submit("interactive", "generate", {"prompt": str(index)})
+            broker.submit(TEXT, "chat", chat(str(index)))
             self.clock.advance(1)
         self.assertEqual(len(broker.forecast(policy)["next_selections"]), 10)
         dashboard = broker.dashboard(policy)
@@ -410,28 +397,26 @@ class TimeBatchSchedulerTests(unittest.TestCase):
 
         fewer = self.make()
         for index in range(3):
-            fewer.submit("interactive", "generate", {"prompt": str(index)})
+            fewer.submit(TEXT, "chat", chat(str(index)))
         self.assertEqual(len(fewer.forecast(policy)["next_selections"]), 3)
         self.assertEqual(len(fewer.dashboard(policy)["forecast"]["next_selections"]), 3)
 
-    def test_interactive_compatibility_and_no_policy_fifo_are_unchanged(self):
+    def test_compatibility_route_and_no_policy_fifo_are_unchanged(self):
         broker = self.make(execution_seconds=1)
-        interactive = compatibility_submit(broker, "generate", {
-            "profile": "interactive", "prompt": "interactive", "priority": 1,
-        })
+        first = compatibility_submit(broker, "chat", {**chat("first"), "profile": TEXT, "priority": 1})
         self.clock.advance(1)
-        later = broker.submit("cron", "generate", {"prompt": "later"})
+        later = broker.submit(OCR, "chat", chat("later"))
 
-        self.assertNotIn("priority", interactive["payload"])
+        self.assertNotIn("priority", first["payload"])
         self.assertTrue(broker.dispatch_once())
-        self.assertEqual(broker.status(interactive["id"])["state"], "completed")
+        self.assertEqual(broker.status(first["id"])["state"], "completed")
         self.assertEqual(broker.status(later["id"])["state"], "queued")
-        self.assertEqual(broker.attempts(interactive["id"])[0]["scheduler_mode"], "fifo")
+        self.assertEqual(broker.attempts(first["id"])[0]["scheduler_mode"], "fifo")
 
     def test_forecast_is_read_only_and_payload_free(self):
         broker = self.make()
-        policy = self.policy({"interactive": {"enabled": True, "weight": 1}})
-        broker.submit("interactive", "generate", {"prompt": "secret"})
+        policy = self.policy({TEXT: {"enabled": True, "weight": 1}})
+        broker.submit(TEXT, "chat", chat("secret"))
         before_events = broker.db.execute("SELECT count(*) FROM audit_events").fetchone()[0]
         first = broker.forecast(policy)
         second = broker.forecast(policy)
@@ -440,6 +425,95 @@ class TimeBatchSchedulerTests(unittest.TestCase):
         self.assertEqual(
             broker.db.execute("SELECT count(*) FROM audit_events").fetchone()[0], before_events,
         )
+
+
+class LaneAccountingTests(unittest.TestCase):
+    def test_voice_weight_two_receives_half_weight_one_budget(self):
+        class Policy:
+            def weight(self, source):
+                return {'local-voice': 2, 'llm-source': 1}[source]
+
+            def snapshot(self):
+                return {'sources': {'local-voice': {'weight': 2}, 'llm-source': {'weight': 1}}}
+
+        broker = Broker.__new__(Broker)
+        broker._active_time_batches = {}
+        available = {
+            'local-voice': {'source': 'local-voice', 'target_model': 'voice-model', 'queued_at': 1, 'created': 1},
+            'llm-source': {'source': 'llm-source', 'target_model': 'llm-model', 'queued_at': 1, 'created': 1},
+        }
+        cycle = broker._new_time_cycle(available, Policy(), 1)
+        voice = cycle['sources']['local-voice']['budget']
+        llm = cycle['sources']['llm-source']['budget']
+        self.assertAlmostEqual(voice, SCHEDULING_HORIZON_SECONDS / 3)
+        self.assertAlmostEqual(llm, 2 * voice)
+
+    def test_parallel_attempts_are_charged_to_their_own_lanes(self):
+        broker = Broker.__new__(Broker)
+        a, b = ('local-voice', 'voice'), ('llm-source', 'llm')
+        broker._active_time_batches = {
+            'a': {'lane': a, 'started': 10},
+            'b': {'lane': b, 'started': 12},
+        }
+        broker._duration_estimates = {}
+        broker._time_cycle = {'sources': {a[0]: {'used': 0}, b[0]: {'used': 0}}, 'total_used': 0}
+        broker._model_batches = {}
+        broker._last_scheduler_decision = None
+        broker._complete_time_batch('b', 17)
+        self.assertEqual(broker._time_cycle['sources'][b[0]]['used'], 5)
+        self.assertIn('a', broker._active_time_batches)
+        broker._complete_time_batch('a', 20)
+        self.assertEqual(broker._time_cycle['sources'][a[0]]['used'], 10)
+        self.assertEqual(broker._time_cycle['total_used'], 15)
+        self.assertFalse(broker._active_time_batches)
+
+    def test_inflight_lane_survives_ready_queue_rebase(self):
+        class Policy:
+            def weight(self, source):
+                return {'local-voice': 2, 'llm-source': 1}[source]
+
+            def snapshot(self):
+                return {'sources': {'local-voice': {'weight': 2}, 'llm-source': {'weight': 1}}}
+
+        broker = Broker.__new__(Broker)
+        broker._active_time_batches = {}
+        a, b = ('local-voice', 'voice'), ('llm-source', 'llm')
+        rows = {a[0]: {'source': a[0], 'target_model': a[1], 'queued_at': 1, 'created': 1},
+                b[0]: {'source': b[0], 'target_model': b[1], 'queued_at': 1, 'created': 1}}
+        cycle = broker._new_time_cycle(rows, Policy(), 1)
+        broker._active_time_batches['a'] = {'lane': a, 'started': 1}
+        cycle = broker._new_time_cycle({b[0]: rows[b[0]]}, Policy(), 2, cycle)
+        self.assertIn(a[0], cycle['sources'])
+        broker._time_cycle = cycle
+        broker._duration_estimates = {}
+        broker._model_batches = {}
+        broker._last_scheduler_decision = None
+        broker._complete_time_batch('a', 11)
+        self.assertEqual(cycle['sources'][a[0]]['used'], 10)
+
+    def test_inflight_lane_survives_fresh_horizon(self):
+        class Policy:
+            def weight(self, source):
+                return 1
+
+            def snapshot(self):
+                return {'sources': {'llm-source': {'weight': 1}}}
+
+        broker = Broker.__new__(Broker)
+        a, b = ('local-voice', 'voice'), ('llm-source', 'llm')
+        broker._active_time_batches = {'a': {'lane': a, 'started': 1}}
+        broker._time_cycle = {'sources': {a[0]: {'used': 100, 'budget': 100,
+                                                  'weight': 2, 'queued_at': 1}}}
+        rows = {b[0]: {'source': b[0], 'target_model': b[1], 'queued_at': 1, 'created': 1}}
+        cycle = broker._new_time_cycle(rows, Policy(), 2)
+        self.assertEqual(cycle['sources'][a[0]]['used'], 0)
+        self.assertTrue(cycle['sources'][a[0]]['accounting_only'])
+        broker._time_cycle = cycle
+        broker._duration_estimates = {}
+        broker._model_batches = {}
+        broker._last_scheduler_decision = None
+        broker._complete_time_batch('a', 11)
+        self.assertEqual(cycle['sources'][a[0]]['used'], 10)
 
 
 if __name__ == "__main__":

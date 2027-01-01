@@ -1,80 +1,71 @@
-# Dedicated read-only Nextcloud media producer
+# Nextcloud photo and video descriptions
 
-> Idle-residency amendment: fixed TTL values below are normal defaults. With queued GPU voice, only the inference request uses a positive 30s cap; see [latency and evidence tradeoffs](VOICE-LATENCY.md).
-
-`POST /v1/jobs` is the existing asynchronous admission API. New clients use:
+Clients submit jobs to `POST /v1/jobs` and read the result later:
 
 ```json
 {
   "source": "nextcloud",
-  "profile": "nextcloud-qwen3-vl",
+  "profile": "nextcloud-eval-qwen-64k-v1",
   "kind": "generate",
-  "source_item_id": "<Nextcloud fileid>",
-  "external_id": "<stable hash of version + processing recipe>",
-  "payload": {"prompt": "Describe these sampled frames and uncertain OCR", "images": ["<base64 JPEG>"]}
+  "source_item_id": "<Nextcloud file id>",
+  "external_id": "<stable hash of file version and recipe>",
+  "payload": {"prompt": "…", "images": ["<base64>"], "think": true}
 }
 ```
 
-Only `qwen3-vl:30b`; 1–4 images, ≤2 MiB decoded per image, prompt ≤16 KiB,
-context 16384, output 2048, temperature0, executor timeout900s. No caller tools,
-model override, context widening, streaming or fallback. Both the source and
-profile are mutually pinned; generic `/api/generate` cannot bypass these checks.
-The separate native OpenClaw route remains unchanged and uses source `openclaw`.
+- Source is `nextcloud` or `nextcloud-alt10`. The source, the profile and
+  `generate` go only together.
+- 1–4 images, up to 2 MiB each after decoding; the prompt is up to 16 KiB.
+- `think` must be `true`. Context 65536, output 16384 and temperature 0 are
+  fixed: leave `options` out or send exactly these values. Other fields are an error.
+- There is no limit on the number of jobs. Unfinished input of the source may
+  take up to 256 MiB, then the answer is 429.
+- A source policy must be configured, otherwise admission is closed.
 
-A configured source policy is mandatory. Operators merge a dedicated nextcloud
-entry with weight7; existing policy files/weights are never modified by this code.
-There is no job-count admission cap: any number of queued jobs accumulates.
-Exact replay is available even when current admission closes. Byte budgets
-(evaluation 256 MiB active normalized payload, request byte limits) still apply.
+Both ids are required. For `nextcloud`, sending the same job again returns the
+first one, even after it has finished or while admission is closed. The same `external_id` with
+another payload or file is an error. After a timeout look the job up with
+`GET /v1/correlations?source=nextcloud&external_id=…` instead of making a new id. `nextcloud-alt10` has
+no such protection: every submission there is a new job.
 
-`external_id` and `source_item_id` are required. Admission persists identity before
-returning; exact retries reuse the same job. Reusing a key with another payload,
-profile, kind or file identity is an error. Completed payload cleanup retains
-hash evidence, so payload-sensitive replay still works. Retention tombstones
-preserve identity until their configured finite TTL and refuse expired replay.
-Startup adds the partial unique index `jobs_nextcloud_external`; no existing
-storage/retention or routing behavior is changed.
+## Which model answers
 
-After a timeout read `GET /v1/correlations?source=nextcloud&external_id=...`, then
-`GET /v1/jobs/<id>`. Do not mint a new key or automatically retry failed/expired jobs.
-The companion helper verifies result source/profile/model before atomic persistence.
-Its MVP uses legacy broker-temporary storage with existing retention. It does not
-send producer-storage capability/ACKs; never enable ACK-required for that client.
-Producer-owned clients elsewhere retain their existing protocols unchanged.
+By default the lane runs `qwen3-vl:30b` on Ollama. Before and after the run the
+broker checks that exactly this model is loaded, with the expected digest,
+quantization and 65536 tokens of context; otherwise the job fails.
 
-Tests: `python3 -m unittest discover -s tests -p test_nextcloud.py -v`.
-Synthetic fixtures only; this does not activate a production source or run media.
+With `BROKER_STRATA_NEXTCLOUD=true` the same lane, including jobs already queued,
+runs on Strata. The broker adds a short system instruction. If foreign words get
+into a Russian description, or the JSON for a window of video frames does not
+match the frame manifest, it asks once more.
 
-## Source-local new-upload priority
+The result records which model, engine and context produced it.
 
-`POST /v1/jobs` accepts `nextcloud_priority: "new_upload"` or `"historical"`
-only for source `nextcloud`; omission defaults to historical. With source
-policy, confirmed new uploads precede historical model lanes within that
-source's weighted turn, without preempting active jobs or other sources.
-Without policy, scheduling remains global FIFO.
+## Final answer only
 
-`POST /v1/jobs/{id}/nextcloud-priority` requires exactly `source`, `external_id`,
-`source_item_id` and `nextcloud_priority: "new_upload"`. All correlation fields
-must match the existing job. Promotion is queued-only, monotonic and idempotent:
-it does not create work, reset queue age or demote on historical replay.
-Producer-storage jobs retain their owner-token requirement. Legacy endpoints
-still require a trusted local network, not public exposure.
-`GET /v1/nextcloud/capabilities` describes this contract.
+Add `?projection=nextcloud-final-v1` to `POST /v1/jobs` or `GET /v1/jobs/{id}` to
+get the job without its payload and the model's reasoning. It contains:
 
-## Retired external priority contract
+- ids, state, timestamps, `input_hash` and `input_bytes`;
+- `request_contract`: model, digest, options and limits of this run;
+- `result`: answer, model, `done`, `done_reason`, token counts and `error` as
+  true or false;
+- `execution_evidence`: what the backend reported.
 
-The broker queue is the sole scheduler. The former external owner-priority
-integration no longer reads a PostgreSQL aggregate, filters candidates or
-changes source weights. `BROKER_NEXTCLOUD_PRIORITY_FILE`, if left in an older
-unit environment, is ignored; remove it only through an authorized operator
-configuration change. `GET /v1/nextcloud/priority` remains available and
-returns `{"schema":"nextcloud-priority-55852-v2","enabled":false}`.
-Existing source-local new-upload promotion remains part of queue scheduling.
-See [forecast](FORECAST.md) for projection limitations.
+Jobs of other sources and other projection names give 400.
 
-Correlation matching is not authentication. Inline jobs can be admitted or
-promoted by callers on the trusted broker interface, just like the legacy job
-controls. If other clients on that interface are untrusted, isolate the server
-behind an appropriate authentication boundary; do not treat a file ID or
-correlation key as a source credential. This sync does not introduce a new
-source-auth protocol or change existing producer credentials.
+## New uploads first
+
+`nextcloud_priority: "new_upload"` puts a job before older files of the same
+source; the default is `historical`. It does not interrupt a running job and does
+not affect other sources. To promote a job already in the queue, send to
+`POST /v1/jobs/{id}/nextcloud-priority`:
+
+```json
+{"source":"nextcloud","external_id":"…","source_item_id":"…","nextcloud_priority":"new_upload"}
+```
+
+All ids must match. Repeating is safe, and nothing demotes a job. Without a source
+policy the queue is plain first in, first out. `GET /v1/nextcloud/capabilities`
+describes this contract. `GET /v1/nextcloud/priority` always answers
+`enabled: false`; it stays for older clients.

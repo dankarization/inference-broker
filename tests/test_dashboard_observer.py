@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from broker.service import Broker
+from support import TEXT
 
 class Ollama:
     def ps(self): return {"models": []}
@@ -21,12 +22,12 @@ class ObserverRegression(unittest.TestCase):
             self.b.db.executemany(
                 "INSERT INTO jobs(id,profile,kind,source,payload,state,created,queued_at,finished,producer_attempt_id) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                ((f"j{i:05}", "interactive", "generate", "history-only",
+                ((f"j{i:05}", TEXT, "chat", "history-only",
                   json.dumps({"model":"local", "prompt":"private"*100}), "completed", i, i, i//3,
                   "hidden" if i%4==0 else None) for i in range(1200)))
             self.b.db.executemany(
                 "INSERT INTO jobs(id,profile,kind,source,payload,state,created,queued_at) VALUES(?,?,?,?,?,?,?,?)",
-                ((f"q{i:05}", "interactive", "generate", "backlog", '{"model":"local"}', "queued", i, i)
+                ((f"q{i:05}", TEXT, "chat", "backlog", '{"model":"local"}', "queued", i, i)
                  for i in range(3000)))
             # JSON after the first ten heads must never be evaluated by forecast.
             self.b.db.execute("UPDATE jobs SET payload='invalid JSON' WHERE id='q02999'")

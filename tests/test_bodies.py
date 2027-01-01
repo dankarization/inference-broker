@@ -9,6 +9,7 @@ from pathlib import Path
 from broker.bodies import INLINE_LIMIT, MARK, BodyUnavailable
 from broker.service import Broker
 from test_broker import FakeOllama, FakeWol
+from support import OCR, TEXT, chat
 
 BIG = "x" * (INLINE_LIMIT + 1)
 
@@ -27,31 +28,30 @@ class BodyFileTests(unittest.TestCase):
         return sorted(self.directory.glob("*")) if self.directory.exists() else []
 
     def submit(self, prompt=BIG, **extra):
-        return self.broker.submit("interactive", "generate", {"prompt": prompt}, **extra)
+        return self.broker.submit(TEXT, "chat", chat(prompt), **extra)
 
     def stored(self, job_id):
         return self.broker.db.execute("SELECT payload FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
 
     def test_small_body_stays_in_the_database(self):
         job = self.submit("short")
-        self.assertEqual(json.loads(self.stored(job["id"]))["prompt"], "short")
+        self.assertEqual(json.loads(self.stored(job["id"]))["messages"][0]["content"], "short")
         self.assertEqual(self.files(), [])
 
     def test_large_body_is_a_private_file_and_reads_back_unchanged(self):
         job = self.submit()
         self.assertLess(len(self.stored(job["id"])), 300)
         self.assertEqual(len(self.files()), 1)
-        self.assertEqual(self.broker.status(job["id"])["payload"]["prompt"], BIG)
+        self.assertEqual(self.broker.status(job["id"])["payload"]["messages"][0]["content"], BIG)
         if os.name == "posix":
             self.assertEqual(self.files()[0].stat().st_mode & 0o077, 0)
             self.assertEqual(self.directory.stat().st_mode & 0o077, 0)
 
     def test_scheduler_still_sees_the_model(self):
-        job = self.broker.submit("openclaw", "chat", {
-            "model": "gemma4:12b", "messages": [{"role": "user", "content": BIG}]}, source="openclaw")
+        job = self.broker.submit(OCR, "chat", chat(BIG, model="glm-ocr:latest"), source="openclaw")
         self.assertEqual(self.broker.db.execute(
             "SELECT json_extract(payload,'$.model') FROM jobs WHERE id=?", (job["id"],)
-        ).fetchone()[0], "gemma4:12b")
+        ).fetchone()[0], "glm-ocr:latest")
 
     def test_execution_gets_the_full_body_and_then_drops_the_file(self):
         job = self.submit()
@@ -72,11 +72,10 @@ class BodyFileTests(unittest.TestCase):
 
     def test_clients_cannot_forge_a_stub(self):
         with self.assertRaises(ValueError):
-            self.broker.submit("interactive", "generate", {MARK: "0" * 64, "prompt": "x"})
+            self.broker.submit(TEXT, "chat", chat("x", **{MARK: "0" * 64}))
 
     def test_resubmission_with_the_same_id_keeps_one_file(self):
-        request = {"model": "gemma4:12b", "messages": [{"role": "user", "content": BIG}]}
-        ids = {self.broker.submit("openclaw-gemma4", "chat", request, source="openclaw",
+        ids = {self.broker.submit(OCR, "chat", chat(BIG), source="openclaw",
                                   external_id="same")["id"] for _ in range(2)}
         self.assertEqual(len(ids), 1)
         self.assertEqual(len(self.files()), 1)

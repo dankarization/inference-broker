@@ -13,13 +13,14 @@ from urllib.request import Request, urlopen
 from broker.dashboard_assets import DashboardAssets
 from broker.http import serve
 from broker.service import Broker
+from support import ANSWER, TEXT, chat
 
 
 class FakeOllama:
     def ps(self): return {"models": []}
     def is_ready(self, _): return True
     def unload(self, _): pass
-    def run(self, *_): return {"done": True}
+    def run(self, *_): return dict(ANSWER)
 
 
 class FakeWol:
@@ -101,8 +102,8 @@ class DashboardAssetTests(unittest.TestCase):
         self.assertEqual(headers["Cache-Control"], "no-store")
 
     def test_html_css_js_edits_invalidate_same_server_and_do_not_change_json_or_jobs(self):
-        queued = self.broker.submit("interactive", "generate", {"prompt": "private"})
-        running = self.broker.submit("interactive", "generate", {"prompt": "private"})
+        queued = self.broker.submit(TEXT, "chat", chat("private"))
+        running = self.broker.submit(TEXT, "chat", chat("private"))
         with self.broker.db:
             self.broker.db.execute(
                 "UPDATE jobs SET state='running',started=110,lease_until=999 WHERE id=?", (running["id"],))
@@ -157,9 +158,9 @@ class DashboardAssetTests(unittest.TestCase):
                 entered.set()
                 if not release.wait(timeout=20):
                     raise RuntimeError("test did not release the execution")
-                return {"done": True}
+                return dict(ANSWER)
         self.broker.ollama = BlockingOllama()
-        job = self.broker.submit("interactive", "generate", {"prompt": "private"})
+        job = self.broker.submit(TEXT, "chat", chat("private"))
         worker = threading.Thread(target=self.broker.dispatch_once)
         worker.start()
         try:

@@ -14,6 +14,7 @@ from broker.profiles import PROFILES, VOICE_PROFILE_NAMES
 from unittest.mock import patch
 from broker.service import Broker, SourcePolicy
 from tests.test_batch_scheduler import MutableClock, FakeOllama, FakeWol
+from support import TEXT, chat
 
 
 class VoiceTests(unittest.TestCase):
@@ -52,7 +53,7 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(self.broker.status(job)['state'], 'completed')
         self.assertEqual(self.broker.status(job)['switch_reason'], 'voice executor call completed')
         self.assertFalse(any(c == 'ps' or isinstance(c, tuple) and c[0] in ('run', 'unload') for c in self.calls))
-        normal = self.broker.submit('interactive', 'generate', {'prompt': 'hello'})['id']
+        normal = self.broker.submit(TEXT, 'chat', chat('hello'))['id']
         self.broker.dispatch_once()
         self.assertEqual(self.broker.status(normal)['state'], 'completed')
         self.assertTrue(any(isinstance(c, tuple) and c[0] == 'run' for c in self.calls))
@@ -346,5 +347,5 @@ class VoiceTests(unittest.TestCase):
 
     def test_profile_contract(self):
         with self.assertRaises(ValueError): self.broker.submit('voice-gigaam-v1', 'transcribe', self.payload, source='other')
-        with self.assertRaises(ValueError): self.broker.submit('interactive', 'transcribe', self.payload, source='local-voice')
+        with self.assertRaises(ValueError): self.broker.submit(TEXT, 'transcribe', self.payload, source='local-voice')
         with self.assertRaises(ValueError): self.broker.submit('voice-wyoming-v1', 'transcribe', self.payload, source='local-voice')

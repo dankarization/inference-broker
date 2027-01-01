@@ -4,9 +4,10 @@ import threading
 import unittest
 from urllib.request import Request, urlopen
 
-from broker.compat import CompatibilityError, stream_frames, submit, submit_shutterstock_canary
+from broker.compat import CompatibilityError, stream_frames, submit, validate_shutterstock_video_payload
 from broker.http import serve
 from broker.service import Broker
+from support import OCR, TEXT, TEXT_MODEL, chat
 
 
 class NoExternalWol:
@@ -22,17 +23,17 @@ class CompatibilityTests(unittest.TestCase):
         self.tmp = tempfile.NamedTemporaryFile()
         return Broker(self.tmp.name, NoExternalOllama(), NoExternalWol(), clock=iter(range(1000)).__next__)
 
-    def test_generate_is_admitted_without_model_escalation_or_external_calls(self):
+    def test_chat_is_admitted_without_model_escalation_or_external_calls(self):
         broker = self.make()
-        job = submit(broker, "generate", {"profile": "interactive", "model": "nemotron3:33b", "prompt": "test", "keep_alive": "forever", "options": {"num_ctx": 4096, "num_predict": 4096}})
+        job = submit(broker, "chat", {"profile": TEXT, "model": TEXT_MODEL, **chat("test"), "keep_alive": "forever", "options": {"num_ctx": 4096, "num_predict": 4096}})
         self.assertEqual(job["state"], "queued")
         self.assertEqual(job["payload"]["options"], {"num_ctx": 4096, "num_predict": 4096})
         self.assertNotIn("model", job["payload"]); self.assertNotIn("keep_alive", job["payload"])
 
     def test_correlation_metadata_is_not_copied_into_inference_payload(self):
         broker = self.make()
-        job = submit(broker, "generate", {
-            "profile": "olya", "prompt": "test",
+        job = submit(broker, "chat", {
+            "profile": OCR, **chat("test"),
             "source_item_id": "photo-42", "external_id": "batch-7",
         })
         self.assertEqual(job["source_item_id"], "photo-42")
@@ -44,56 +45,51 @@ class CompatibilityTests(unittest.TestCase):
         broker = self.make()
         with self.assertRaisesRegex(CompatibilityError, "server-side profile"): submit(broker, "generate", {"prompt": "x"})
         with self.assertRaisesRegex(CompatibilityError, "server-side profile"): submit(broker, "generate", {"profile": "shutterstock", "prompt": "photo"})
-        with self.assertRaisesRegex(CompatibilityError, "caller model"): submit(broker, "generate", {"profile": "cron", "model": "evil", "prompt": "x"})
-        with self.assertRaisesRegex(CompatibilityError, "messages"): submit(broker, "chat", {"profile": "interactive", "messages": []})
+        with self.assertRaisesRegex(CompatibilityError, "caller model"): submit(broker, "generate", {"profile": OCR, "model": "evil", "prompt": "x"})
+        with self.assertRaisesRegex(CompatibilityError, "messages"): submit(broker, "chat", {"profile": TEXT, "messages": []})
 
-    def test_shutterstock_canary_accepts_media_shape_but_rejects_unbounded_input(self):
-        broker = self.make()
-        job = submit_shutterstock_canary(broker, {
-            "model": "qwen3-vl:30b", "prompt": "classify", "images": ["aGVsbG8="],
-            "format": {"type": "object"}, "options": {"num_ctx": 999999},
-        })
-        self.assertEqual(job["profile"], "shutterstock-canary")
-        self.assertEqual(job["source"], "shutterstock-canary")
-        self.assertEqual(job["payload"]["options"], {"temperature": 0, "seed": 42})
+    def test_shutterstock_video_accepts_frames_but_rejects_unbounded_input(self):
+        request = {"prompt": "classify", "images": ["aGVsbG8="], "format": {"type": "object"}}
+        self.assertEqual(validate_shutterstock_video_payload(
+            {**request, "options": {"num_ctx": 999999}}), request)
         with self.assertRaisesRegex(CompatibilityError, "base64"):
-            submit_shutterstock_canary(broker, {"prompt": "x", "images": ["not base64!"], "format": {}})
+            validate_shutterstock_video_payload({**request, "images": ["not base64!"]})
         with self.assertRaisesRegex(CompatibilityError, "JSON Schema"):
-            submit_shutterstock_canary(broker, {"prompt": "x", "images": ["aGVsbG8="], "format": "json"})
+            validate_shutterstock_video_payload({**request, "format": "json"})
 
     def test_admission_uses_global_fifo_order(self):
         broker = self.make()
-        low = submit(broker, "generate", {"profile": "olya", "prompt": "low"})
-        high = submit(broker, "generate", {"profile": "interactive", "prompt": "high"})
+        low = submit(broker, "chat", {"profile": OCR, **chat("low")})
+        high = submit(broker, "chat", {"profile": TEXT, **chat("high")})
         self.assertEqual(low["queue_position"], 1)
         self.assertEqual(broker.status(low["id"])["queue_position"], 1)
         self.assertEqual(high["queue_position"], 2)
 
     def test_compatibility_ignores_removed_legacy_scheduling_field(self):
-        job = submit(self.make(), "generate", {
-            "profile": "interactive", "prompt": "x", "priority": 1,
+        job = submit(self.make(), "chat", {
+            "profile": TEXT, **chat("x"), "priority": 1,
         })
         self.assertNotIn("priority", job["payload"])
 
     def test_ndjson_frames_cover_queued_cancellation_and_failure(self):
         broker = self.make()
-        queued = submit(broker, "generate", {"profile": "cron", "prompt": "queued"})
+        queued = submit(broker, "chat", {"profile": OCR, **chat("queued")})
         admission = [json.loads(frame) for frame in stream_frames(queued)]
         self.assertEqual(admission[0]["broker"]["state"], "queued"); self.assertFalse(admission[0]["done"])
         cancellation = [json.loads(frame) for frame in stream_frames(broker.cancel(queued["id"]))]
         self.assertEqual(cancellation[-1]["done_reason"], "cancelled")
-        failed = submit(broker, "generate", {"profile": "cron", "prompt": "failed"})
+        failed = submit(broker, "chat", {"profile": OCR, **chat("failed")})
         with broker.db: broker.db.execute("UPDATE jobs SET state='failed', error='synthetic' WHERE id=?", (failed["id"],))
         failure = [json.loads(frame) for frame in stream_frames(broker.status(failed["id"]))]
         self.assertTrue(failure[-1]["done"]); self.assertEqual(failure[-1]["error"], "broker job failed")
 
-    def test_http_generate_streams_only_admission_without_dispatch(self):
+    def test_http_chat_streams_only_admission_without_dispatch(self):
         broker = self.make(); server = serve(broker, port=0)
         thread = threading.Thread(target=server.handle_request); thread.start()
         try:
             request = Request(
-                f"http://127.0.0.1:{server.server_port}/api/generate",
-                data=json.dumps({"profile": "cron", "prompt": "local", "stream": True}).encode(),
+                f"http://127.0.0.1:{server.server_port}/api/chat",
+                data=json.dumps({"profile": OCR, **chat("local"), "stream": True}).encode(),
                 headers={"Content-Type": "application/json"}, method="POST",
             )
             with urlopen(request) as response:

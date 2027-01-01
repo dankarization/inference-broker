@@ -1,16 +1,15 @@
 """A request-local idle TTL hint, never a scheduler or an unload operation."""
 
 # Retain a positive grace for bounded post-inference /api/ps evidence (5s).
-# Zero would invalidate Qwen64, nightly and summary residency contracts.
+# Zero would invalidate the Qwen64 residency contract.
 VOICE_DEMAND_KEEP_ALIVE_SECONDS = 30
 
 
 def inference_policy(broker, profile):
     from .voice import _HTTP_WORKERS, voice_contour
-    from .asr import PROFILE as ASR_PROFILE
 
     configured = profile.keep_alive_seconds
-    gpu_profiles = tuple(sorted(set(_HTTP_WORKERS) | {voice_contour.PROFILE, ASR_PROFILE}))
+    gpu_profiles = tuple(sorted(set(_HTTP_WORKERS) | {voice_contour.PROFILE}))
     with broker.lock:
         # This is only a residency hint. The existing scheduler still decides
         # eligibility, order, weights and leases; no work is claimed here.

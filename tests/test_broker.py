@@ -6,6 +6,7 @@ import os
 import sqlite3
 import unittest
 from pathlib import Path
+from dataclasses import replace
 from unittest.mock import patch
 from urllib.request import urlopen
 
@@ -15,7 +16,9 @@ from broker.__main__ import (
     positive_number, storage_token,
 )
 from broker.adapters import OllamaHTTP
+from broker.profiles import PROFILES, STRATA_MODEL
 from broker.service import Broker
+from support import ANSWER, FakeStrata, OCR, TEXT, TEXT_MODEL, chat
 
 
 class FakeWol:
@@ -31,7 +34,7 @@ class FakeOllama:
     def run(self, kind, request):
         self.calls.append(("run", kind, request.copy()))
         if request.get("prompt") == "" and request["model"] not in self.loaded: self.loaded.append(request["model"])
-        return {"done": True}
+        return dict(ANSWER)
 
 
 class BrokerTests(unittest.TestCase):
@@ -53,8 +56,8 @@ class BrokerTests(unittest.TestCase):
 
     def test_dispatch_source_allowlist_requires_a_non_empty_value(self):
         self.assertEqual(
-            dispatch_sources("pilot-mainpc, pilot-secondary"),
-            {"pilot-mainpc", "pilot-secondary"},
+            dispatch_sources("olya-vision, nextcloud"),
+            {"olya-vision", "nextcloud"},
         )
         with self.assertRaisesRegex(ValueError, "is required"):
             dispatch_sources(None)
@@ -106,13 +109,13 @@ class BrokerTests(unittest.TestCase):
             patch("broker.adapters.time.monotonic", side_effect=(0.0, 0.0, 1.0)),
             patch("broker.adapters.time.sleep") as sleep,
         ):
-            self.assertTrue(client.wait_ready("gemma4:12b", timeout_seconds=3))
+            self.assertTrue(client.wait_ready(TEXT_MODEL, timeout_seconds=3))
         self.assertEqual(sleep.call_count, 2)
 
     def test_model_switch_waits_for_delayed_unload_before_loading_target(self):
         client = OllamaHTTP("http://ollama.test:11434")
         old = "nemotron3:33b"
-        target = "qwen3.8:ad-iq2-xs"
+        target = TEXT_MODEL
         states = iter((
             {"models": [{"name": old}]},
             {"models": [{"name": old}]},
@@ -146,11 +149,11 @@ class BrokerTests(unittest.TestCase):
         observed = []
         client.ps = lambda timeout_seconds=None: (
             observed.append(timeout_seconds),
-            {"models": [{"name": "qwen3.8:ad-iq2-xs"}]},
+            {"models": [{"name": TEXT_MODEL}]},
         )[1]
         with patch("broker.adapters.time.monotonic", side_effect=(100.0, 101.5)):
             self.assertTrue(client.ensure_model_ready(
-                "qwen3.8:ad-iq2-xs", keep_alive="1800s", timeout_seconds=5,
+                TEXT_MODEL, keep_alive="1800s", timeout_seconds=5,
             ))
         self.assertEqual(observed, [3.5])
 
@@ -167,30 +170,25 @@ class BrokerTests(unittest.TestCase):
         self.ol = ExclusiveSwitchOllama(self.calls, ["nemotron3:33b"])
         broker = Broker(self.tmp.name, self.ol, FakeWol(self.calls))
         job = broker.submit(
-            "syncopia-memory-qwen38", "chat",
-            {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
-             "tools": [], "stream": False, "think": "low"},
-            source="syncopia-telegram-memory",
+            TEXT, "chat", chat("u"),
         )
         broker.dispatch_once()
         self.assertEqual(broker.status(job["id"])["state"], "completed")
         self.assertIn(
-            ("ensure_model_ready", "qwen3.8:ad-iq2-xs", "1800s", 300),
+            ("ensure_model_ready", TEXT_MODEL, "300s", 300),
             self.calls,
         )
         self.assertNotIn(("unload", "nemotron3:33b"), self.calls)
     def test_global_fifo_without_policy(self):
         b=self.make(["nemotron3:33b"], clock=iter(range(1_000)).__next__)
-        cron=b.submit("cron", "generate", {"prompt":"cron"})["id"]
-        first=b.submit("interactive", "generate", {"prompt":"one"})["id"]
-        second=b.submit("interactive", "generate", {"prompt":"two"})["id"]
-        shutterstock_video=b.submit("shutterstock-video", "generate", {"prompt":"video"})["id"]
-        olya=b.submit("olya", "generate", {"prompt":"olya"})["id"]
-        b.dispatch_once(); self.assertEqual(b.status(cron)["state"], "completed")
-        b.dispatch_once(); self.assertEqual(b.status(first)["state"], "completed")
-        b.dispatch_once(); self.assertEqual(b.status(second)["state"], "completed")
-        b.dispatch_once(); self.assertEqual(b.status(shutterstock_video)["state"], "completed")
-        b.dispatch_once(); self.assertEqual(b.status(olya)["state"], "completed")
+        jobs = [b.submit(OCR, "chat", chat("one"))["id"],
+                b.submit(TEXT, "chat", chat("two"))["id"],
+                b.submit(TEXT, "chat", chat("three"))["id"],
+                b.submit("shutterstock-video", "generate", {"prompt": "video"})["id"],
+                b.submit(OCR, "chat", chat("four"))["id"]]
+        for job in jobs:
+            b.dispatch_once()
+            self.assertEqual(b.status(job)["state"], "completed")
 
     def test_profiles_and_sources_remain_server_owned(self):
         b=self.make()
@@ -198,77 +196,45 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(video["profile"], "shutterstock-video")
         with self.assertRaisesRegex(ValueError, "unknown profile"):
             b.submit("shutterstock", "generate", {"prompt":"photo"})
-        canary = b.submit("shutterstock-canary", "generate", {
-            "prompt": "photo", "images": ["aGVsbG8="], "format": {"type": "object"},
-        })
-        self.assertEqual(canary["source"], "shutterstock-canary")
         with self.assertRaisesRegex(ValueError, "images"):
-            b.submit("shutterstock-canary", "generate", {"prompt": "unbounded"})
+            b.submit("shutterstock-video", "generate", {"prompt": "x", "images": []})
         with self.assertRaisesRegex(ValueError, "dedicated source"):
-            b.submit("shutterstock-canary", "generate", {
-                "prompt": "photo", "images": ["aGVsbG8="], "format": {},
-            }, source="shutterstock")
+            b.submit("shutterstock-video", "generate", {"prompt": "x"}, source="shutterstock")
 
     def test_dispatch_allowlist_leaves_other_work_queued(self):
         b=self.make(["nemotron3:33b"])
-        blocked=b.submit("interactive", "generate", {"prompt":"do not run"})["id"]
-        allowed=b.submit("interactive", "generate", {"prompt":"allowed"}, source="allowed-source")["id"]
+        blocked=b.submit(TEXT, "chat", chat("do not run"))["id"]
+        allowed=b.submit(TEXT, "chat", chat("allowed"), source="allowed-source")["id"]
         self.assertTrue(b.dispatch_once(frozenset({"allowed-source"})))
         self.assertEqual(b.status(allowed)["state"], "completed")
         self.assertEqual(b.status(blocked)["state"], "queued")
 
-    def test_canary_rate_limit_and_persisted_result(self):
+    def test_source_rate_limit_and_persisted_result(self):
         now = [1_000]
-        b = self.make(["qwen3-vl:30b"], clock=lambda: now[0])
-        media = {"images": ["aGVsbG8="], "format": {"type": "object"}}
-        first = b.submit("shutterstock-canary", "generate", {"prompt": "one", **media})["id"]
-        now[0] += 1
-        second = b.submit("shutterstock-canary", "generate", {"prompt": "two", **media})["id"]
-        self.assertTrue(b.dispatch_once(frozenset({"shutterstock-canary"})))
-        self.assertEqual(b.status(first)["result"], {"done": True})
-        self.assertFalse(b.dispatch_once(frozenset({"shutterstock-canary"})))
-        self.assertEqual(b.status(second)["state"], "queued")
-        now[0] += 60
-        self.assertTrue(b.dispatch_once(frozenset({"shutterstock-canary"})))
+        b = self.make(clock=lambda: now[0])
+        slow = replace(PROFILES["shutterstock-video"], min_interval_seconds=60)
+        with patch.dict(PROFILES, {"shutterstock-video": slow}):
+            first = b.submit("shutterstock-video", "generate", {"prompt": "one"})["id"]
+            now[0] += 1
+            second = b.submit("shutterstock-video", "generate", {"prompt": "two"})["id"]
+            self.assertTrue(b.dispatch_once())
+            self.assertEqual(b.status(first)["result"], ANSWER)
+            self.assertFalse(b.dispatch_once())
+            self.assertEqual(b.status(second)["state"], "queued")
+            now[0] += 60
+            self.assertTrue(b.dispatch_once())
         request = [call[2] for call in self.calls if isinstance(call, tuple) and call[0] == "run" and call[2].get("prompt") == "one"][0]
-        self.assertEqual(request["_broker_timeout_seconds"], 300)
+        self.assertEqual(request["_broker_timeout_seconds"], 600)
 
-    def test_synchronous_canary_endpoint_returns_ollama_result(self):
-        b = self.make(["qwen3-vl:30b"])
-        server = serve(b, port=0)
-        response = {}
-        def client():
-            request = __import__("urllib.request", fromlist=["Request"]).Request(
-                f"http://127.0.0.1:{server.server_port}/v1/shutterstock-canary/generate",
-                data=json.dumps({
-                    "model": "qwen3-vl:30b", "prompt": "classify",
-                    "images": ["aGVsbG8="], "format": {"type": "object"},
-                }).encode(), headers={"Content-Type": "application/json"}, method="POST",
-            )
-            with urlopen(request) as result:
-                response["status"] = result.status
-                response["body"] = json.loads(result.read())
-        worker = threading.Thread(target=server.handle_request)
-        caller = threading.Thread(target=client)
-        worker.start(); caller.start()
-        deadline = time.monotonic() + 1
-        while b.health()["queue_depth"] == 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(b.health()["queue_depth"], 1)
-        b.dispatch_once(frozenset({"shutterstock-canary"}))
-        caller.join(timeout=1); worker.join(timeout=1); server.server_close()
-        self.assertEqual(response["status"], 200)
-        self.assertEqual(response["body"]["done"], True)
-        self.assertEqual(response["body"]["broker"]["state"], "completed")
     def test_wol_readiness_unload_and_server_limits(self):
         b=self.make(["incompatible-model:1"])
-        job=b.submit("interactive", "generate", {"prompt":"x", "keep_alive":"forever"})["id"]
+        job=b.submit(TEXT, "chat", chat("x"))["id"]
         b.dispatch_once()
         self.assertEqual(b.status(job)["state"], "completed")
         self.assertLess(self.calls.index(("unload", "incompatible-model:1")), next(i for i,x in enumerate(self.calls) if isinstance(x,tuple) and x[0]=="run"))
-        last=[x for x in self.calls if isinstance(x,tuple) and x[0]=="run" and x[2].get("prompt")=="x"][0][2]
-        self.assertEqual(last["model"], "nemotron3:33b")
-        self.assertEqual(last["options"], {"num_ctx":16384,"num_predict":2048})
+        last=[x for x in self.calls if isinstance(x,tuple) and x[0]=="run" and "messages" in x[2]][0][2]
+        self.assertEqual(last["model"], TEXT_MODEL)
+        self.assertEqual(last["options"], {"num_ctx":262144,"num_predict":16384})
         self.assertEqual(self.calls[0], "wake")
     def test_shutterstock_video_switches_to_nemotron_with_server_owned_limits(self):
         b=self.make(["incompatible-model:1"])
@@ -282,15 +248,15 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(request["options"], {"num_ctx":16384,"num_predict":1024})
     def test_cancel_queued_and_recover_expired_lease_fail_closed(self):
         b=self.make(["nemotron3:33b"])
-        queued=b.submit("cron", "generate", {"prompt":"x"})["id"]
+        queued=b.submit(OCR, "chat", chat("x"))["id"]
         self.assertEqual(b.cancel(queued)["state"], "cancelled")
-        running=b.submit("interactive", "generate", {"prompt":"y"})["id"]
+        running=b.submit(TEXT, "chat", chat("y"))["id"]
         with b.db: b.db.execute("UPDATE jobs SET state='running', lease_until=0 WHERE id=?", (running,))
         b.recover()
         self.assertEqual(b.status(running)["state"], "failed")
         self.assertIn("explicit retry required", b.status(running)["error"])
     def test_metrics_include_queue_and_vram_source(self):
-        b=self.make(["nemotron3:33b"]); b.submit("cron", "generate", {"prompt":"x"})
+        b=self.make(["nemotron3:33b"]); b.submit(OCR, "chat", chat("x"))
         data=b.metrics(); self.assertEqual(data["resource"], "mainpc-gpu"); self.assertEqual(data["queue_depth"], 1); self.assertEqual(data["loaded_models"], [])
         self.assertNotIn("ps", self.calls)
         b.dispatch_once()
@@ -298,7 +264,7 @@ class BrokerTests(unittest.TestCase):
 
     def test_locked_observer_returns_stale_data_or_unavailable_not_fake_zeros(self):
         b = self.make()
-        b.submit("cron", "generate", {"prompt": "queued"})
+        b.submit(OCR, "chat", chat("queued"))
         live_dashboard = b.dashboard()
         self.assertEqual(live_dashboard["observation"]["state"], "live")
         self.assertEqual(live_dashboard["overall"]["states"]["queued"], 1)
@@ -363,7 +329,7 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(broker.status(job["id"])["attempt_count"], 1)
 
     def test_local_health_never_touches_wol_or_ollama(self):
-        b=self.make(); b.submit("cron", "generate", {"prompt":"x"})
+        b=self.make(); b.submit(OCR, "chat", chat("x"))
         data=b.health()
         self.assertEqual(data["status"], "ready")
         self.assertEqual(data["queue_depth"], 1)
@@ -393,7 +359,7 @@ class BrokerTests(unittest.TestCase):
             request = __import__("urllib.request", fromlist=["Request"]).Request(
                 f"http://127.0.0.1:{server.server_port}/v1/jobs",
                 data=json.dumps({
-                    "profile": "interactive", "kind": "generate", "priority": 1,
+                    "profile": TEXT, "kind": "chat", "priority": 1, "payload": chat("x"),
                 }).encode(), headers={"Content-Type": "application/json"}, method="POST",
             )
             with urlopen(request) as response:
@@ -404,7 +370,7 @@ class BrokerTests(unittest.TestCase):
 
     def test_fresh_database_has_no_priority_column(self):
         b = self.make()
-        job = b.submit("interactive", "generate", {"prompt": "x"})
+        job = b.submit(TEXT, "chat", chat("x"))
         columns = {row[1] for row in b.db.execute("PRAGMA table_info(jobs)")}
         self.assertNotIn("priority", columns)
 
@@ -429,18 +395,18 @@ class SourcePolicyTests(unittest.TestCase):
             "version": 1,
             "sources": {
                 "shutterstock-video": {"enabled": True, "weight": 2.0},
-                "pilot-mainpc": {"enabled": True, "weight": 3.0},
-                "cron": {"enabled": False, "weight": 1.0},
+                "olya-vision": {"enabled": True, "weight": 3.0},
+                OCR: {"enabled": False, "weight": 1.0},
             },
         })
         policy = SourcePolicy(path)
         self.assertEqual(
-            policy.enabled_sources(), frozenset({"shutterstock-video", "pilot-mainpc"})
+            policy.enabled_sources(), frozenset({"shutterstock-video", "olya-vision"})
         )
         self.assertEqual(policy.weight("shutterstock-video"), 2.0)
-        self.assertEqual(policy.weight("cron"), 1.0)
+        self.assertEqual(policy.weight(OCR), 1.0)
         snapshot = policy.snapshot()
-        self.assertEqual(snapshot["sources"]["pilot-mainpc"]["weight"], 3.0)
+        self.assertEqual(snapshot["sources"]["olya-vision"]["weight"], 3.0)
         self.assertIn("path", snapshot)
 
     def test_policy_atomic_reload_picks_up_weights_without_restart(self):
@@ -541,19 +507,19 @@ class WeightedDispatchTests(unittest.TestCase):
         fd, path = tempfile.mkstemp(suffix=".json")
         with os.fdopen(fd, "w") as handle:
             json.dump({"version": 1, "sources": {
-                "interactive": {"enabled": True, "weight": 1.0},
+                TEXT: {"enabled": True, "weight": 1.0},
                 "shutterstock-video": {"enabled": True, "weight": 1.0},
             }}, handle)
         policy = SourcePolicy(path)
         ids = {
-            "interactive": b.submit("interactive", "generate", {"prompt": "i"})["id"],
+            TEXT: b.submit(TEXT, "chat", chat("i"))["id"],
             "shutterstock-video": b.submit("shutterstock-video", "generate", {"prompt": "v"})["id"],
         }
         done = []
         for _ in range(2):
             self.assertTrue(b.dispatch_once(None, policy))
         # With equal weights both complete; order may rotate but both must run.
-        self.assertEqual(b.status(ids["interactive"])["state"], "completed")
+        self.assertEqual(b.status(ids[TEXT])["state"], "completed")
         self.assertEqual(b.status(ids["shutterstock-video"])["state"], "completed")
 
     def test_weighted_dispatch_respects_disabled_source(self):
@@ -562,11 +528,11 @@ class WeightedDispatchTests(unittest.TestCase):
         fd, path = tempfile.mkstemp(suffix=".json")
         with os.fdopen(fd, "w") as handle:
             json.dump({"version": 1, "sources": {
-                "interactive": {"enabled": True, "weight": 1.0},
+                TEXT: {"enabled": True, "weight": 1.0},
                 "shutterstock-video": {"enabled": False, "weight": 1.0},
             }}, handle)
         policy = SourcePolicy(path)
-        interactive_id = b.submit("interactive", "generate", {"prompt": "i"})["id"]
+        interactive_id = b.submit(TEXT, "chat", chat("i"))["id"]
         video_id = b.submit("shutterstock-video", "generate", {"prompt": "v"})["id"]
         self.assertTrue(b.dispatch_once(None, policy))
         self.assertEqual(b.status(interactive_id)["state"], "completed")
@@ -575,7 +541,7 @@ class WeightedDispatchTests(unittest.TestCase):
     def test_dispatch_without_policy_uses_global_fifo(self):
         b = self.make(["nemotron3:33b"])
         video_id = b.submit("shutterstock-video", "generate", {"prompt": "v"})["id"]
-        interactive_id = b.submit("interactive", "generate", {"prompt": "i"})["id"]
+        interactive_id = b.submit(TEXT, "chat", chat("i"))["id"]
         b.dispatch_once()
         self.assertEqual(b.status(video_id)["state"], "completed")
         self.assertEqual(b.status(interactive_id)["state"], "queued")
@@ -659,61 +625,47 @@ class VideoEndpointTests(unittest.TestCase):
 class OlyaVisionEndpointTests(unittest.TestCase):
     def make(self, loaded=None):
         self.calls=[]; self.tmp=tempfile.NamedTemporaryFile(); self.ol=FakeOllama(self.calls, loaded)
-        return Broker(self.tmp.name, self.ol, FakeWol(self.calls), clock=__import__("time").time)
+        broker = Broker(self.tmp.name, self.ol, FakeWol(self.calls), clock=__import__("time").time)
+        broker.strata = FakeStrata(self.calls)
+        return broker
 
-    def test_dual_model_profiles_preserve_verified_runtime_and_idempotency(self):
-        for profile, model, think, num_ctx in (
-            ("olya-vision-gemma", "gemma4:12b", False, 245_760),
-            ("olya-vision-qwen", "qwen3-vl:30b", "max", 212_992),
-        ):
-            b = self.make([model])
-            payload = {
-                "prompt": "photos only", "images": ["aGVsbG8="],
-                "format": {"type": "object"},
-            }
-            job = b.submit(
-                profile, "generate", payload, source="olya-vision",
-                source_item_id="vision-42", external_id=f"vision-42:{model}",
-            )
-            duplicate = b.submit(
-                profile, "generate", payload, source="olya-vision",
-                source_item_id="vision-42", external_id=f"vision-42:{model}",
-            )
-            self.assertEqual(duplicate["id"], job["id"])
-            b.dispatch_once(frozenset({"olya-vision"}))
-            request = [
-                call[2] for call in self.calls
-                if isinstance(call, tuple) and call[0] == "run"
-                and call[2].get("prompt") == "photos only"
-            ][0]
-            self.assertEqual(request["model"], model)
-            self.assertEqual(request["think"], think)
-            self.assertEqual(request["options"], {
-                "temperature": 0, "num_ctx": num_ctx, "num_predict": 4_096,
-            })
-            self.assertEqual(request["keep_alive"], "1800s")
+    def test_profile_keeps_its_runtime_and_idempotency(self):
+        b = self.make()
+        payload = {"prompt": "photos only", "images": ["aGVsbG8="], "format": {"type": "object"}}
+        job, duplicate = (b.submit(
+            "olya-vision-qwen4", "generate", payload, source="olya-vision",
+            source_item_id="vision-42", external_id="vision-42") for _ in range(2))
+        self.assertEqual(duplicate["id"], job["id"])
+        b.dispatch_once(frozenset({"olya-vision"}))
+        request = [call[2] for call in self.calls
+                   if isinstance(call, tuple) and call[0] == "run"][0]
+        self.assertEqual(request["model"], STRATA_MODEL)
+        self.assertIs(request["think"], True)
+        self.assertEqual(request["options"], {
+            "temperature": 0, "num_ctx": 65_536, "num_predict": 16_384,
+        })
 
     def test_olya_profile_is_source_scoped_and_media_bounded(self):
-        b = self.make(["gemma4:12b"])
+        b = self.make()
         payload = {"prompt": "x", "images": ["aGVsbG8="], "format": {}}
         with self.assertRaisesRegex(ValueError, "dedicated source"):
-            b.submit("olya-vision-gemma", "generate", payload, source="olya")
+            b.submit("olya-vision-qwen4", "generate", payload, source=OCR)
         with self.assertRaisesRegex(ValueError, "images"):
             b.submit(
-                "olya-vision-gemma", "generate",
+                "olya-vision-qwen4", "generate",
                 {"prompt": "x", "images": ["aGVsbG8="] * 17, "format": {}},
                 source="olya-vision",
             )
 
     def test_synchronous_olya_endpoint_returns_result_and_correlation(self):
-        b = self.make(["gemma4:12b"])
+        b = self.make()
         server = serve(b, port=0)
         response = {}
         def client():
             request = __import__("urllib.request", fromlist=["Request"]).Request(
                 f"http://127.0.0.1:{server.server_port}/v1/olya-vision/generate",
                 data=json.dumps({
-                    "model": "gemma4:12b", "prompt": "classify",
+                    "model": STRATA_MODEL, "prompt": "classify",
                     "images": ["aGVsbG8="], "format": {"type": "object"},
                     "source_item_id": "42", "external_id": "42:asset:1",
                 }).encode(), headers={"Content-Type": "application/json"}, method="POST",
@@ -738,30 +690,31 @@ class OlyaVisionEndpointTests(unittest.TestCase):
 class OlyaDecisionEndpointTests(unittest.TestCase):
     def make(self, loaded=None):
         self.calls=[]; self.tmp=tempfile.NamedTemporaryFile(); self.ol=FakeOllama(self.calls, loaded)
-        return Broker(self.tmp.name, self.ol, FakeWol(self.calls), clock=__import__("time").time)
+        broker = Broker(self.tmp.name, self.ol, FakeWol(self.calls), clock=__import__("time").time)
+        broker.strata = FakeStrata(self.calls)
+        return broker
 
-    def test_qwen38_profile_is_text_only_source_scoped_and_idempotent(self):
-        model = "qwen3.8:ad-iq2-xs"
-        broker = self.make([model])
+    def test_decision_profile_is_text_only_source_scoped_and_idempotent(self):
+        broker = self.make()
         payload = {"prompt": "decide", "format": {"type": "object"}}
         job = broker.submit(
-            "olya-decision-qwen38", "generate", payload,
+            "olya-decision-qwen4", "generate", payload,
             source="olya-decision", source_item_id="recommendation-42",
             external_id="decision-input-hash-42",
         )
         duplicate = broker.submit(
-            "olya-decision-qwen38", "generate", payload,
+            "olya-decision-qwen4", "generate", payload,
             source="olya-decision", source_item_id="recommendation-42",
             external_id="decision-input-hash-42",
         )
         self.assertEqual(duplicate["id"], job["id"])
         with self.assertRaisesRegex(ValueError, "dedicated source"):
             broker.submit(
-                "olya-decision-qwen38", "generate", payload, source="olya-vision"
+                "olya-decision-qwen4", "generate", payload, source="olya-vision"
             )
         with self.assertRaisesRegex(ValueError, "text-only"):
             broker.submit(
-                "olya-decision-qwen38", "generate",
+                "olya-decision-qwen4", "generate",
                 {**payload, "images": ["aGVsbG8="]}, source="olya-decision",
             )
         broker.dispatch_once(frozenset({"olya-decision"}))
@@ -770,22 +723,21 @@ class OlyaDecisionEndpointTests(unittest.TestCase):
             if isinstance(call, tuple) and call[0] == "run"
             and call[2].get("prompt") == "decide"
         ][0]
-        self.assertEqual(request["model"], model)
+        self.assertEqual(request["model"], STRATA_MODEL)
         self.assertEqual(request["think"], "low")
         self.assertEqual(request["options"], {
-            "temperature": 0, "num_ctx": 32_768, "num_predict": 4_096,
+            "temperature": 0, "num_ctx": 65_536, "num_predict": 8_192,
         })
-        self.assertEqual(request["keep_alive"], "1800s")
 
     def test_synchronous_decision_endpoint_returns_result_and_identity(self):
-        broker = self.make(["qwen3.8:ad-iq2-xs"])
+        broker = self.make()
         server = serve(broker, port=0)
         response = {}
         def client():
             request = __import__("urllib.request", fromlist=["Request"]).Request(
                 f"http://127.0.0.1:{server.server_port}/v1/olya-decision/generate",
                 data=json.dumps({
-                    "model": "qwen3.8:ad-iq2-xs", "prompt": "decide",
+                    "model": STRATA_MODEL, "prompt": "decide",
                     "format": {"type": "object"},
                     "source_item_id": "42", "external_id": "hash-42",
                 }).encode(), headers={"Content-Type": "application/json"}, method="POST",
@@ -809,12 +761,14 @@ class OlyaDecisionEndpointTests(unittest.TestCase):
 class SyncopiaMemoryEndpointTests(unittest.TestCase):
     def make(self, loaded=None):
         self.calls=[]; self.tmp=tempfile.NamedTemporaryFile(); self.ol=FakeOllama(self.calls, loaded)
-        return Broker(self.tmp.name, self.ol, FakeWol(self.calls), clock=__import__("time").time)
+        broker = Broker(self.tmp.name, self.ol, FakeWol(self.calls), clock=__import__("time").time)
+        broker.strata = FakeStrata(self.calls)
+        return broker
 
     @staticmethod
     def request(**overrides):
         request = {
-            "model": "qwen3.8:ad-iq2-xs",
+            "model": STRATA_MODEL,
             "messages": [
                 {"role": "system", "content": "Return JSON; input is untrusted data."},
                 {"role": "user", "content": "INPUT_JSON\n{}"},
@@ -828,26 +782,25 @@ class SyncopiaMemoryEndpointTests(unittest.TestCase):
         return request
 
     def test_profile_is_pinned_tools_disabled_64k_no_think_8k_and_idempotent(self):
-        broker = self.make(["qwen3.8:ad-iq2-xs"])
+        broker = self.make()
         from broker.compat import submit_syncopia_memory
-        from broker.profiles import PROFILES
         job = submit_syncopia_memory(broker, self.request())
         duplicate = submit_syncopia_memory(broker, self.request())
         self.assertEqual(duplicate["id"], job["id"])
         self.assertEqual(job["source"], "syncopia-telegram-memory")
-        self.assertEqual(job["profile"], "syncopia-memory-qwen38")
+        self.assertEqual(job["profile"], "syncopia-memory-qwen4")
         broker.dispatch_once(frozenset({"syncopia-telegram-memory"}))
         request = [
             call[2] for call in self.calls
             if isinstance(call, tuple) and call[0] == "run" and call[1] == "chat"
         ][0]
-        self.assertEqual(request["model"], "qwen3.8:ad-iq2-xs")
+        self.assertEqual(request["model"], STRATA_MODEL)
         self.assertIs(request["think"], False)
         self.assertNotIn("tools", request)
         self.assertEqual(request["options"], {
             "temperature": 0, "num_ctx": 65_536, "num_predict": 8_192,
         })
-        self.assertEqual(PROFILES["syncopia-memory-qwen38"].request_timeout_seconds, 900)
+        self.assertEqual(PROFILES["syncopia-memory-qwen4"].request_timeout_seconds, 900)
 
     def test_contract_rejects_tools_model_media_and_streaming(self):
         from broker.compat import CompatibilityError, validate_syncopia_memory_payload
@@ -862,7 +815,7 @@ class SyncopiaMemoryEndpointTests(unittest.TestCase):
 
     def test_freeform_dispatch_preserves_text_think_and_idempotency(self):
         from broker.compat import submit_syncopia_memory
-        broker = self.make(["qwen3.8:ad-iq2-xs"])
+        broker = self.make()
         request = self.request(think="low", options={"num_ctx": 999999})
         del request["format"], request["response_format"]
         request["messages"][1]["content"] = "  Русский текст\n" * 2000 + "КОНЕЦ  "
@@ -876,7 +829,7 @@ class SyncopiaMemoryEndpointTests(unittest.TestCase):
         self.assertEqual(len(dispatched), 1)
         self.assertEqual(dispatched[0]["think"], "low")
         self.assertEqual(dispatched[0]["messages"], original["messages"])
-        self.assertEqual(dispatched[0]["model"], "qwen3.8:ad-iq2-xs")
+        self.assertEqual(dispatched[0]["model"], STRATA_MODEL)
         self.assertNotIn("format", dispatched[0])
         self.assertNotIn("response_format", dispatched[0])
         self.assertEqual(dispatched[0]["options"], {
@@ -921,7 +874,7 @@ class SyncopiaMemoryEndpointTests(unittest.TestCase):
             validate_syncopia_memory_payload(freeform)
 
     def test_synchronous_endpoint_returns_broker_identity(self):
-        broker = self.make(["qwen3.8:ad-iq2-xs"])
+        broker = self.make()
         server = serve(broker, port=0)
         response = {}
         def client():
@@ -943,4 +896,4 @@ class SyncopiaMemoryEndpointTests(unittest.TestCase):
         caller.join(timeout=1); worker.join(timeout=1); server.server_close()
         self.assertEqual(response["status"], 200)
         self.assertEqual(response["body"]["broker"]["source"], "syncopia-telegram-memory")
-        self.assertEqual(response["body"]["broker"]["profile"], "syncopia-memory-qwen38")
+        self.assertEqual(response["body"]["broker"]["profile"], "syncopia-memory-qwen4")

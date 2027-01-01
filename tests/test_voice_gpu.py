@@ -176,7 +176,7 @@ class VoiceGPUTests(unittest.TestCase):
                     raise ValueError('local request invalid')
         self.assertIsNone(broker.fence)
 
-    def test_native_asr_fence_is_not_interpreted_as_voice(self):
+    def test_foreign_fence_is_not_interpreted_as_voice(self):
         broker=Store();broker.fence={'request_id':ID,'job_id':'job'}
         with patch.object(g,'worker') as worker:
             self.assertFalse(g.reconcile(broker,broker.fence))

@@ -12,6 +12,7 @@ from broker.strata import (NEXTCLOUD_CONTRACT, SERVER_MODEL, StrataError, Strata
                            from_openai, stray_words, take_nextcloud, to_openai,
                            window_faults)
 from test_broker import FakeOllama, FakeWol
+from support import TEXT, chat
 
 MODEL = PROFILES["openclaw-strata-qwen4"].model
 PNG, JPEG = "iVBORw0KGgoAAAANSUhEUgAA", "/9j/4AAQSkZJRgABAQAAAQAB"
@@ -107,7 +108,7 @@ class QueueTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.ollama = FakeOllama(self.log, ["gemma4:12b"])
+        self.ollama = FakeOllama(self.log, ["glm-ocr:latest"])
         self.broker = Broker(Path(temporary.name) / "db", self.ollama, FakeWol(self.log))
         self.addCleanup(self.broker.db.close)
         self.broker.strata = StrataHTTP(f"http://127.0.0.1:{server.server_port}", "secret")
@@ -123,10 +124,10 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((job["state"], job["result"]["message"]["content"]), ("completed", "hi"))
         self.assertEqual(self.body["max_tokens"], PROFILES["openclaw-strata-qwen4"].max_output)
         events = [item for item in self.log if item[0] in {"unload", "strata"}]
-        self.assertEqual(events, [("unload", "gemma4:12b"),
+        self.assertEqual(events, [("unload", "glm-ocr:latest"),
                                   ("strata", "/v1/chat/completions", "Bearer secret")])
         self.assertTrue(self.loaded)
-        self.broker.submit("interactive", "generate", {"prompt": "x"})
+        self.broker.submit(TEXT, "chat", chat("x"))
         self.assertTrue(self.broker.dispatch_once())
         self.assertFalse(self.loaded)
         unload = self.log.index(("strata", "/v1/unload", "Bearer secret"))
@@ -250,7 +251,7 @@ class QueueTests(unittest.TestCase):
 
     def test_an_absent_server_does_not_block_other_work(self):
         self.broker.strata = StrataHTTP("http://127.0.0.1:9", "secret")
-        job = self.broker.submit("interactive", "generate", {"prompt": "x"})
+        job = self.broker.submit(TEXT, "chat", chat("x"))
         self.assertTrue(self.broker.dispatch_once())
         self.assertEqual(self.broker.status(job["id"])["state"], "completed")
         self.assertEqual(self.ask()["state"], "failed")

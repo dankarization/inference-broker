@@ -8,7 +8,9 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from broker.http import serve
+from broker.profiles import STRATA_MODEL
 from broker.service import Broker, SourcePolicy
+from support import ANSWER, TEXT, TEXT_MODEL, chat
 
 
 class FakeWol:
@@ -27,7 +29,7 @@ class FakeOllama:
         pass
 
     def run(self, _kind, _request):
-        return {"done": True}
+        return dict(ANSWER)
 
 
 class BlockingOllama(FakeOllama):
@@ -38,7 +40,7 @@ class BlockingOllama(FakeOllama):
     def run(self, _kind, _request):
         self.started.set()
         self.release.wait(2)
-        return {"done": True}
+        return dict(ANSWER)
 
 
 class SourceControlsTests(unittest.TestCase):
@@ -86,14 +88,14 @@ class SourceControlsTests(unittest.TestCase):
 
     def submit(self, source, prompt="private"):
         return self.broker.submit(
-            "interactive", "generate", {"prompt": prompt}, source=source
+            TEXT, "chat", chat(prompt), source=source
         )
 
     def test_unregistered_source_and_retries_are_blocked_while_reads_remain(self):
         existing = self.submit('alpha')
         self.broker.cancel(existing['id'])
-        self.assertEqual(self.request('/v1/jobs', {'profile': 'interactive', 'kind': 'generate',
-            'source': 'unregistered', 'payload': {'prompt': 'synthetic'}})[0], 202)
+        self.assertEqual(self.request('/v1/jobs', {'profile': TEXT, 'kind': 'chat',
+            'source': 'unregistered', 'payload': chat('synthetic')})[0], 202)
         self.assertEqual(self.policy.weight('unregistered'), 5)
         self.policy.set_admission_allowed('alpha', False)
         self.assertEqual(self.request('/v1/jobs/'+existing['id']+'/retry', {})[0], 403)
@@ -103,7 +105,7 @@ class SourceControlsTests(unittest.TestCase):
 
     def test_declared_maintenance_blocks_all_submission_shapes_and_retains_replay(self):
         with open(self.policy_path) as f: raw = json.load(f)
-        for name in ('local-voice', 'openclaw', 'shutterstock-canary', 'shutterstock-video',
+        for name in ('local-voice', 'openclaw', 'shutterstock-video',
                      'olya-vision', 'olya-decision', 'syncopia-telegram-memory'):
             raw['sources'][name] = {'enabled': True, 'weight': 2}
         with open(self.policy_path, 'w') as f: json.dump(raw, f)
@@ -120,18 +122,16 @@ class SourceControlsTests(unittest.TestCase):
         # Disabled admission controls are covered by the real frontend harness.
         self.assertEqual(self.broker.submit('voice-gigaam-v1', 'transcribe', voice,
                          source='local-voice', external_id='k', source_item_id='item')['id'], first['id'])
-        from broker.openclaw import MODEL
         media = {'prompt': 'test', 'images': ['YQ=='], 'format': {'type': 'object'}}
         routes = [
-            ('/v1/jobs', {'profile': 'interactive', 'kind': 'generate', 'source': 'alpha', 'payload': {'prompt': 'x'}}),
-            ('/api/generate', {'profile': 'interactive', 'source': 'alpha', 'prompt': 'x', 'stream': False}),
-            ('/api/chat', {'profile': 'interactive', 'source': 'alpha', 'messages': [{'role': 'user', 'content': 'x'}], 'stream': False}),
-            ('/openclaw/api/chat', {'model': MODEL, 'messages': [{'role': 'user', 'content': 'x'}], 'stream': False}),
-            ('/v1/shutterstock-canary/generate', media),
+            ('/v1/jobs', {'profile': TEXT, 'kind': 'chat', 'source': 'alpha', 'payload': chat('x')}),
+            ('/api/generate', {'profile': 'shutterstock-video', 'source': 'shutterstock-video', 'prompt': 'x', 'stream': False}),
+            ('/api/chat', {'profile': TEXT, 'source': 'alpha', 'messages': [{'role': 'user', 'content': 'x'}], 'stream': False}),
+            ('/openclaw/api/chat', {'model': TEXT_MODEL, 'messages': [{'role': 'user', 'content': 'x'}], 'stream': False}),
             ('/v1/shutterstock-video/generate', media),
-            ('/v1/olya-vision/generate', {**media, 'model': 'gemma4:12b'}),
-            ('/v1/olya-decision/generate', {'model': 'qwen3.8:ad-iq2-xs', 'prompt': 'x', 'format': {'type': 'object'}}),
-            ('/v1/syncopia-memory/extract', {'model': 'qwen3.8:ad-iq2-xs', 'messages': [{'role': 'system', 'content': 'x'}, {'role': 'user', 'content': 'x'}], 'tools': [], 'stream': False, 'response_format': {'type': 'json_object'}, 'format': {'type': 'object'}}),
+            ('/v1/olya-vision/generate', {**media, 'model': STRATA_MODEL}),
+            ('/v1/olya-decision/generate', {'model': STRATA_MODEL, 'prompt': 'x', 'format': {'type': 'object'}}),
+            ('/v1/syncopia-memory/extract', {'model': STRATA_MODEL, 'messages': [{'role': 'system', 'content': 'x'}, {'role': 'user', 'content': 'x'}], 'tools': [], 'stream': False, 'response_format': {'type': 'json_object'}, 'format': {'type': 'object'}}),
         ]
         for path, body in routes:
             with self.subTest(path=path):
@@ -181,15 +181,15 @@ class SourceControlsTests(unittest.TestCase):
         )
         for path, request_body in (
             ("/v1/jobs", {
-                "profile": "interactive",
-                "kind": "generate",
+                "profile": TEXT,
+                "kind": "chat",
                 "source": "alpha",
-                "payload": {"prompt": "must-not-persist"},
+                "payload": chat("must-not-persist"),
             }),
-            ("/api/generate", {
-                "profile": "interactive",
+            ("/api/chat", {
+                "profile": TEXT,
                 "source": "alpha",
-                "prompt": "must-not-persist",
+                **chat("must-not-persist"),
                 "stream": False,
             }),
         ):
@@ -216,10 +216,10 @@ class SourceControlsTests(unittest.TestCase):
         status, _ = self.request("/v1/sources/alpha/admission", {"allowed": True})
         self.assertEqual(status, 200)
         status, admitted = self.request("/v1/jobs", {
-            "profile": "interactive",
-            "kind": "generate",
+            "profile": TEXT,
+            "kind": "chat",
             "source": "alpha",
-            "payload": {"prompt": "hot-unblock"},
+            "payload": chat("hot-unblock"),
         })
         self.assertEqual(status, 202)
         self.assertEqual(admitted["state"], "queued")
@@ -265,8 +265,8 @@ class SourceControlsTests(unittest.TestCase):
         broker = Broker(database.name, ollama, FakeWol(), clock=lambda: next(ticks))
         self.addCleanup(broker.db.close)
         broker.use_source_policy(self.policy)
-        running = broker.submit("interactive", "generate", {"prompt": "first"}, source="alpha")
-        queued = broker.submit("interactive", "generate", {"prompt": "second"}, source="alpha")
+        running = broker.submit(TEXT, "chat", chat("first"), source="alpha")
+        queued = broker.submit(TEXT, "chat", chat("second"), source="alpha")
 
         worker = threading.Thread(
             target=broker.dispatch_once,

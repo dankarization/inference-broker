@@ -6,12 +6,14 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from broker.http import serve
-from broker.nextcloud_priority import NextcloudPriority
 import test_nextcloud as fixtures
+from support import TEXT, chat
 
 
 class NextcloudPriorityTests(unittest.TestCase):
     setUp = fixtures.NextcloudTests.setUp
+    write_policy = fixtures.NextcloudTests.write_policy
+    open = fixtures.NextcloudTests.open
     submit = fixtures.NextcloudTests.submit
 
     def promotion(self, job):
@@ -27,8 +29,8 @@ class NextcloudPriorityTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.submit('invalid', nextcloud_priority=value)
         with self.assertRaises(ValueError):
-            self.broker.submit('interactive', 'generate', {'prompt': 'synthetic'},
-                               source='interactive', nextcloud_priority='new_upload')
+            self.broker.submit(TEXT, 'chat', chat('synthetic'),
+                               source='openclaw', nextcloud_priority='new_upload')
         self.assertEqual(self.broker.health()['queue_depth'], 2)
 
     def test_exact_replay_promotes_without_resetting_identity_or_queue_age(self):
@@ -94,10 +96,6 @@ class NextcloudPriorityTests(unittest.TestCase):
         self.assertEqual(request(endpoint, self.promotion(job), token)['nextcloud_priority'],
                          'new_upload')
 
-    def test_retired_compatibility_adapter_never_opens_file_or_connection(self):
-        gate = NextcloudPriority(lambda: self.fail('external connection is forbidden'))
-        rows = [{'id': 'one', 'source': 'nextcloud'}, {'id': 'two', 'source': 'peer'}]
-        with gate.hold(self.broker.db):
-            self.assertEqual(gate.candidates(rows), (rows, None))
-        self.assertFalse(gate.contract()['enabled'])
-        self.assertFalse(NextcloudPriority.from_file('/definitely/not/a/real/path').contract()['enabled'])
+
+if __name__ == '__main__':
+    unittest.main()
