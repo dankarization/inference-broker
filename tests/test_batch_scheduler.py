@@ -250,6 +250,21 @@ class TimeBatchSchedulerTests(unittest.TestCase):
                             "ORDER BY sequence DESC LIMIT 1").fetchone()[0], expected)
         self.assertLess(positions[True], positions[False])
 
+    def test_an_urgent_source_does_not_wait_out_an_endless_backlog(self):
+        broker = self.make(execution_seconds=100)
+        policy = self.policy({"olya-vision": {"weight": 1}, "shutterstock-video": {"weight": 7}})
+        backlog = [self.submit_video(broker, f"v{index}") for index in range(20)]
+        broker.dispatch_once(policy=policy)
+        # Not only the first request of the hour goes next, every one does.
+        for turn in range(3):
+            urgent = self.submit_olya(broker, f"o{turn}")
+            for _ in range(2):
+                broker.dispatch_once(policy=policy)
+            self.assertEqual(broker.status(urgent)["state"], "completed", turn)
+            broker.dispatch_once(policy=policy)
+        self.assertGreaterEqual(
+            sum(broker.status(job)["state"] == "completed" for job in backlog), 4)
+
     def test_larger_arrival_does_not_jump_smaller_queued_work(self):
         broker = self.make()
         policy = self.policy({"olya-vision": {"weight": 1}, "shutterstock-video": {"weight": 7}})

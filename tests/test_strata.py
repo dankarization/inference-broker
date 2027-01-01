@@ -92,7 +92,11 @@ class QueueTests(unittest.TestCase):
                 test.loaded = self.path != "/v1/unload"
                 test.body = body
                 text = test.texts.pop(0) if test.texts and self.path != "/v1/unload" else "hi"
-                self.reply(answer(content=text), test.status)
+                if text == "bad json":
+                    self.reply({"error": {"code": "structured_output_failed",
+                                          "message": "model did not return valid JSON: line 3"}}, 502)
+                else:
+                    self.reply(answer(content=text), test.status)
 
             def log_message(self, *_):
                 pass
@@ -211,6 +215,16 @@ class QueueTests(unittest.TestCase):
         job = self.ask()
         self.assertEqual(job["state"], "failed")
         self.assertIn("HTTP 503", job["error"])
+
+    def test_bad_json_is_asked_about_once(self):
+        self.texts = ["bad json", "{}"]
+        self.assertEqual(self.ask()["result"]["message"]["content"], "{}")
+        self.assertIn("line 3", self.body["messages"][0]["content"])
+        self.assertEqual(self.body["messages"][1]["content"], "hello")
+        self.texts = ["bad json", "bad json", "{}"]
+        job = self.ask()
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("valid JSON", job["error"])
 
     def test_an_absent_server_does_not_block_other_work(self):
         self.broker.strata = StrataHTTP("http://127.0.0.1:9", "secret")

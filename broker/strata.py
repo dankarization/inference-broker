@@ -44,6 +44,10 @@ class StrataError(RuntimeError):
     """Strata refused the request or sent something that is not an answer."""
 
 
+class StrataBadJSON(StrataError):
+    """The model finished, but not with the JSON that the request asked for."""
+
+
 def _image(data: str) -> dict:
     head = base64.b64decode(data[:24])
     kind = ("png" if head.startswith(b"\x89PNG") else
@@ -210,7 +214,13 @@ class StrataHTTP:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 value = json.loads(response.read())
         except urllib.error.HTTPError as exc:
-            exc.close()
+            with exc:
+                try:
+                    error = json.loads(exc.read(65_536))["error"]
+                except (OSError, ValueError, KeyError, TypeError):
+                    error = None
+            if isinstance(error, dict) and error.get("code") == "structured_output_failed":
+                raise StrataBadJSON(f"Strata: {str(error.get('message'))[:200]}") from None
             raise StrataError(f"Strata answered HTTP {exc.code} to {path}") from None
         if not isinstance(value, dict):
             raise StrataError("Strata answer is malformed")
@@ -234,8 +244,22 @@ class StrataHTTP:
             raise StrataError("Strata did not release the GPU")
 
     def run(self, kind: str, request: dict, timeout: float) -> dict:
-        started = time.monotonic()
-        answer = self._call("/v1/chat/completions", to_openai(kind, request), timeout)
+        started, body = time.monotonic(), to_openai(kind, request)
+        try:
+            answer = self._call("/v1/chat/completions", body, timeout)
+        except StrataBadJSON as error:
+            # The server checks JSON only after the answer. Say what was wrong, once.
+            left = timeout - (time.monotonic() - started)
+            if left < 60:
+                raise
+            note = (f"Your previous answer was rejected ({error}). Return one valid JSON object: "
+                    "escape quotes and line breaks inside strings, no text around the object.")
+            messages = body["messages"]
+            if messages[0]["role"] == "system":
+                messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + note}
+            else:
+                messages.insert(0, {"role": "system", "content": note})
+            answer = self._call("/v1/chat/completions", body, left)
         return from_openai(kind, request["model"], answer, time.monotonic() - started)
 
     def describe(self, request: dict, timeout: float) -> dict:
