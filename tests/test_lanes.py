@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from broker import lanes, voice, voice_gpu
-from broker.service import Broker, Dispatcher
+from broker.service import Broker, Dispatcher, content_evidence
 
 GIGAAM, WHISPER = lanes.GIGAAM, lanes.WHISPER
 SETTINGS = {f"BROKER_{name}_{part}": value

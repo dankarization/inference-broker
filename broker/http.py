@@ -212,14 +212,16 @@ def serve(broker, host="127.0.0.1", port=8088, policy=None, storage_token=None):
                 try:
                     if not isinstance(body, dict): raise ValueError("request body must be JSON object")
                     projection = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("projection")
-                    if projection is not None and (projection != ["nextcloud-final-v1"] or body.get("source") not in NEXTCLOUD_SOURCES):
+                    brief = projection == ["without-payload-v1"]
+                    if projection is not None and not brief and (projection != ["nextcloud-final-v1"] or body.get("source") not in NEXTCLOUD_SOURCES):
                         raise ValueError("unsupported projection")
                     result = broker.submit(body["profile"], body["kind"], body.get("payload", {}),
                                            body.get("source"), body.get("source_item_id"),
                                            body.get("external_id"), body.get("producer_storage"),
                                            model=body.get("model"), options=body.get("options"), weight=body.get("weight"),
                                            nextcloud_priority=body.get("nextcloud_priority"))
-                    self._json(202, broker.nextcloud_projection(result) if projection else result)
+                    self._json(202, broker.status_without_payload(result["id"]) if brief
+                               else broker.nextcloud_projection(result) if projection else result)
                 except SourceAdmissionBlocked as error: self._admission_blocked(error)
                 except SourceQueueFull as error: self._json(429, {"error": str(error)})
                 except (KeyError, TypeError, ValueError, StorageContractError) as e: self._json(400, {"error": str(e)})
@@ -644,9 +646,10 @@ def serve(broker, host="127.0.0.1", port=8088, policy=None, storage_token=None):
                 if broker.producer_storage_job(job_id) and not self._storage_authorized():
                     return
                 try:
-                    result = broker.status(job_id)
                     projection = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("projection")
-                    if projection is not None:
+                    brief = projection == ["without-payload-v1"]
+                    result = broker.status_without_payload(job_id) if brief else broker.status(job_id)
+                    if projection is not None and not brief:
                         if projection != ["nextcloud-final-v1"]: raise ValueError("unsupported projection")
                         result = broker.nextcloud_projection(result)
                     self._json(200 if result else 404, result or {"error":"not found"})

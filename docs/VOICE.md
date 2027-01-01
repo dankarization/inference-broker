@@ -26,6 +26,9 @@ A profile without its URL and token fails; it never falls back to another one. A
 worker must report the model the profile expects. GPU workers are described in
 [workers/README.md](../workers/README.md).
 
+Add `?projection=without-payload-v1` to both calls: the answer then has
+`input_hash` instead of the request. Without it every poll returns the whole audio.
+
 Sending the same job again with the same ids returns the first one. Use this after
 a lost connection instead of a new id. `clients/broker_voice_client.py` does it
 for you; set `BROKER_VOICE_ENABLED=1`. Audio and text are stored in the broker
