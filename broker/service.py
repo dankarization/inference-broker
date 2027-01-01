@@ -35,7 +35,7 @@ from .profiles import EVALUATION_PROFILE_NAMES, OPENCLAW_EXECUTOR_PROFILE_NAMES,
 from . import nightly_eval, syncopia_daily, syncopia_summary
 from .profiles import NIGHTLY_PROFILE_NAMES, VOICE_PROFILE_NAMES
 from . import residency
-from . import voice, llamacpp, llamacpp_chat
+from . import voice, llamacpp, llamacpp_chat, strata
 from .evaluation import normalize_request as normalize_evaluation_request
 from .evaluation import validate_result as validate_evaluation_result
 from .bodies import MARK as BODY_MARK, BodyStore, BodyUnavailable
@@ -313,6 +313,7 @@ class Broker:
         self.ollama, self.wol, self.clock, self.lease_seconds = ollama, wol, clock, lease_seconds
         self.whisper_executor = whisper_executor
         self.llamacpp_executor = llamacpp_executor
+        self.strata = None
         self._asr_ready_after = 0.0
         self._idle_fence_probe_after = 0.0
         self.asr_release_on_llm_demand = bool(asr_release_on_llm_demand)
@@ -2551,12 +2552,32 @@ class Broker:
                 if self.executor_fence() and not self.reconcile_executor_fence():
                     if not self.whisper_executor or not self.whisper_executor.release_idle(self):
                         return
-                for model in self.ollama.ps().get("models", []):
-                    self.ollama.unload(model["name"])
-                self._loaded_models_cache = []
+                self._unload_ollama()
+                if self.strata is not None:
+                    self.strata.release()
             except Exception:
                 # Backend outages must not kill the dispatcher; retry next tick.
                 LOGGER.warning("Paused queue GPU unload failed; will retry", exc_info=True)
+
+    def _unload_ollama(self) -> None:
+        for model in self.ollama.ps().get("models", []):
+            self.ollama.unload(model["name"])
+        self._loaded_models_cache = []
+
+    def _run_strata(self, row, profile) -> dict:
+        if self.strata is None:
+            raise RuntimeError("Strata is not configured")
+        self._unload_ollama()
+        # Ollama confirms an unload before the memory is really free.
+        deadline = time.monotonic() + 30
+        while self.ollama.ps().get("models"):
+            if time.monotonic() > deadline:
+                raise RuntimeError("Ollama did not release the GPU")
+            time.sleep(0.25)
+        payload = json.loads(row["payload"])
+        options = {"num_predict": profile.max_output, **payload.get("options", {})}
+        return self.strata.run(row["kind"], {**payload, "model": profile.model, "options": options},
+                               profile.request_timeout_seconds)
 
     def set_executor_fence(self, request_id, job_id):
         with self.lock, self.db:
@@ -2815,6 +2836,9 @@ class Broker:
         return True
 
     def _execute(self, row):
+        if (self.strata is not None and row["profile"] != voice.voice_cpu.PROFILE
+                and PROFILES[row["profile"]].executor != strata.EXECUTOR):
+            self.strata.release()  # it fills the whole card
         if row["profile"] == llamacpp_chat.PROFILE:
             if (row["source"] != "openclaw" or row["kind"] != "chat"
                     or self.llamacpp_executor is None
@@ -2869,6 +2893,12 @@ class Broker:
             self._finish_execution(row, result, "voice executor call completed")
             return
         self.wol.wake()
+        if profile.executor == strata.EXECUTOR:
+            result = self._run_strata(row, profile)
+            if row["source"] == "openclaw":
+                validate_openclaw_result(result, profile.model)
+            self._finish_execution(row, result, "Strata call completed")
+            return
         nightly_evidence = None
         if row["profile"] in NIGHTLY_PROFILE_NAMES:
             payload = json.loads(row["payload"])

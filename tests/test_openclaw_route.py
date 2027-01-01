@@ -17,6 +17,9 @@ from broker.profiles import (OPENCLAW_LEGACY_PROFILE_NAMES, OPENCLAW_PROFILE_NAM
 from broker.service import Broker
 
 
+STRATA_MODEL = PROFILES["openclaw-strata-qwen4"].model
+
+
 class FakeWol:
     def wake(self):
         pass
@@ -166,10 +169,11 @@ class OpenClawRouteTests(unittest.TestCase):
             "qwen4:35b-a3b-q4_K_M": (65_536, 8_192, True),
             "qwen4:35b-a3b-q4_K_M-longprobe-v1": (524_288, 131_072, True),
             LLAMACPP_MODEL: None,
+            STRATA_MODEL: None,
         }
         self.assertEqual(set(OPENCLAW_PROFILES_BY_MODEL), set(cases))
-        # The llama.cpp lane has its own executor and its own tests.
-        del cases[LLAMACPP_MODEL]
+        # These lanes have their own executors and their own tests.
+        del cases[LLAMACPP_MODEL], cases[STRATA_MODEL]
         for model, (context, output, vision) in cases.items():
             with self.subTest(model=model):
                 profile = OPENCLAW_PROFILES_BY_MODEL[model]
@@ -574,7 +578,7 @@ class NativeWaitBudgetTests(unittest.TestCase):
             elif name == "openclaw-qwen4-longprobe-v1":
                 self.assertEqual(profile.request_timeout_seconds, 7200)
                 self.assertEqual(openclaw_wait_seconds(profile), 7500)
-            elif name in {"openclaw-bolt-e4b", "openclaw-qwen4"}:
+            elif name in {"openclaw-bolt-e4b", "openclaw-qwen4", "openclaw-strata-qwen4"}:
                 self.assertEqual(profile.request_timeout_seconds, 1800)
                 self.assertEqual(openclaw_wait_seconds(profile), 2100)
             elif name.startswith("uncensored-eval-"):

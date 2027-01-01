@@ -4,7 +4,7 @@ After=default.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/.local/share/ollama-inference-broker
+WorkingDirectory=%h/.local/share/ollama-inference-broker/current
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=BROKER_BIND=127.0.0.1
 Environment=BROKER_PORT=8088
@@ -16,6 +16,7 @@ Environment=BROKER_JOURNAL_SIZE_LIMIT_BYTES=67108864
 Environment=BROKER_WAL_BUDGET_BYTES=134217728
 Environment=BROKER_WAL_CHECKPOINT_INTERVAL_SECONDS=60
 Environment=BROKER_MIN_FREE_SPACE_BYTES=2147483648
+EnvironmentFile=-%h/.local/share/ollama-inference-broker/current/release.env
 EnvironmentFile=%h/.config/ollama-inference-broker/broker.env
 ExecStartPre=/usr/bin/mkdir -p %h/.local/state/ollama-inference-broker
 ExecStart=/usr/bin/python3 -m broker

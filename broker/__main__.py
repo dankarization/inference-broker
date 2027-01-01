@@ -65,18 +65,18 @@ def positive_integer(value: str | None, default: int, name: str) -> int:
     return parsed
 
 
-def storage_token(path: str | None) -> str | None:
-    """Load the storage mutation credential from an owner-only file."""
+def storage_token(path: str | None, setting="BROKER_STORAGE_TOKEN_FILE") -> str | None:
+    """Load a credential from an owner-only file."""
     configured = policy_path(path)
     if configured is None:
         return None
     token_path = Path(configured)
     stat = token_path.stat()
     if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
-        raise ValueError("BROKER_STORAGE_TOKEN_FILE must be owner-only")
+        raise ValueError(f"{setting} must be owner-only")
     token = token_path.read_text(encoding="utf-8").strip()
     if len(token) < 32:
-        raise ValueError("BROKER_STORAGE_TOKEN_FILE must contain at least 32 characters")
+        raise ValueError(f"{setting} must contain at least 32 characters")
     return token
 
 
@@ -141,6 +141,12 @@ def main() -> None:
             raise ValueError("llama.cpp requires both URL and token file")
         broker.llamacpp_executor = LlamaCppHTTP(os.environ["BROKER_LLAMACPP_URL"], token,
             chat_enabled=dispatch_enabled(os.environ.get("BROKER_LLAMACPP_CHAT_ENABLED", "false")))
+    if os.environ.get("BROKER_STRATA_URL"):
+        from .strata import StrataHTTP
+        token = storage_token(os.environ.get("BROKER_STRATA_TOKEN_FILE"), "BROKER_STRATA_TOKEN_FILE")
+        if not token:
+            raise ValueError("BROKER_STRATA_URL requires BROKER_STRATA_TOKEN_FILE")
+        broker.strata = StrataHTTP(os.environ["BROKER_STRATA_URL"], token)
     asr_api = None
     if os.environ.get("BROKER_ASR_SPOOL"):
         from .asr import ASRAPI, Spool, WhisperExecutor, WhisperHTTP
