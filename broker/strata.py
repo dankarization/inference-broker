@@ -151,6 +151,27 @@ def stray_words(text: str, prompt: str) -> list[str]:
     return sorted({word for word in found if word not in known})
 
 
+def window_faults(text: str, prompt: str) -> list[str]:
+    """What the archive would refuse in the answer for a window of video frames."""
+    manifest = re.search(r"^FRAME_MANIFEST: (\[.*\])\s*$", prompt, re.M)
+    if not manifest:
+        return []
+    try:
+        value, wanted = json.loads(text), json.loads(manifest[1])
+        frames, limits = value["frames"], value["limitations"]
+        faults = []
+        if set(value) != {"summary_ru", "frames", "limitations"}:
+            faults.append("ключи только summary_ru, frames и limitations")
+        if not isinstance(limits, list) or not all(isinstance(item, str) for item in limits):
+            faults.append("limitations — список строк, а не одна строка")
+        if [(item["index"], item["pts"]) for item in frames] != [
+                (item["frame_index"], item["pts"]) for item in wanted]:
+            faults.append("index и pts точно как в FRAME_MANIFEST, все кадры по порядку")
+        return faults
+    except (ValueError, KeyError, TypeError):
+        return ["строго один объект JSON с ключами summary_ru, frames и limitations"]
+
+
 def evidence(status: dict, sampled_at: float) -> dict:
     """What the server said it was running right after the answer."""
     context = status.get("context")
@@ -218,15 +239,23 @@ class StrataHTTP:
         return from_openai(kind, request["model"], answer, time.monotonic() - started)
 
     def describe(self, request: dict, timeout: float) -> dict:
-        """One Nextcloud answer; asks once more when foreign words got in."""
+        """One Nextcloud answer; asks once more when it is malformed or has foreign words."""
+        def faults(answer: dict) -> tuple[list[str], list[str]]:
+            return (window_faults(answer["response"], request["prompt"]),
+                    stray_words(answer["response"], request["prompt"]))
+
         system, started = NEXTCLOUD_CONTRACT["system"], time.monotonic()
         first = self.run("generate", {**request, "system": system}, timeout)
-        stray = stray_words(first["response"], request["prompt"])
+        shape, stray = faults(first)
         left = timeout - (time.monotonic() - started)
-        if not stray or left < 60:
+        if not (shape or stray) or left < 60:
             return first
-        system += " В прошлом ответе были чужие слова, обойдись без них: " + ", ".join(stray[:20])
+        if shape:
+            system += " В прошлом ответе была ошибка формы, нужно: " + "; ".join(shape) + "."
+        if stray:
+            system += " В прошлом ответе были чужие слова, обойдись без них: " + ", ".join(stray[:20])
         second = self.run("generate", {**request, "system": system}, left)
+        # A well-formed answer matters more than a foreign word in it.
         better = (second["done_reason"] == "stop"
-                  and len(stray_words(second["response"], request["prompt"])) < len(stray))
+                  and tuple(map(len, faults(second))) < (len(shape), len(stray)))
         return second if better else first

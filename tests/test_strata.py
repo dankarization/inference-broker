@@ -9,7 +9,8 @@ from broker.profiles import PROFILES
 from broker.qwen_budget import PROFILE as QWEN64_PROFILE
 from broker.service import Broker, SourcePolicy
 from broker.strata import (NEXTCLOUD_CONTRACT, SERVER_MODEL, StrataError, StrataHTTP,
-                           from_openai, stray_words, take_nextcloud, to_openai)
+                           from_openai, stray_words, take_nextcloud, to_openai,
+                           window_faults)
 from test_broker import FakeOllama, FakeWol
 
 MODEL = PROFILES["openclaw-strata-qwen4"].model
@@ -180,6 +181,26 @@ class QueueTests(unittest.TestCase):
     def test_quotes_keys_and_prompt_words_are_not_foreign(self):
         text = '{"summary_ru": "Надпись «sale», HP 250g, кадр pts."}'
         self.assertEqual(stray_words(text, "index/pts"), [])
+
+    def test_a_malformed_window_is_asked_about_once(self):
+        prompt = 'Опиши.\nFRAME_MANIFEST: [{"frame_index": 3, "pts": 0.1, "sha256": "a"}]'
+        window = lambda **changes: json.dumps({"summary_ru": "Стена.", "limitations": ["Нет звука."], "frames": [
+            {"index": 3, "pts": 0.1, "description_ru": "Стена."}], **changes}, ensure_ascii=False)
+        self.assertEqual(window_faults(window(), prompt), [])
+        self.assertEqual(window_faults("не JSON", "Опиши фото."), [])
+        for bad in ("не JSON", "[]", window(frames=[]), window(extra=1), window(limitations=[1]),
+                    window(frames=[{"index": 3, "pts": 0.2}])):
+            self.assertTrue(window_faults(bad, prompt), bad)
+        request = {"model": MODEL, "prompt": prompt, "options": {}}
+        answers = [window(limitations="Нет звука."), window()]
+        asked = []
+        def run(kind, sent, timeout):
+            asked.append(sent["system"])
+            return {"response": answers[len(asked) - 1], "done_reason": "stop"}
+        self.broker.strata.run = run
+        self.assertEqual(self.broker.strata.describe(request, 600)["response"], window())
+        self.assertEqual(len(asked), 2)
+        self.assertIn("limitations — список строк", asked[1])
 
     def test_nextcloud_rejects_an_answer_from_another_model(self):
         self.model = "something-else"
