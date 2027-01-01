@@ -908,7 +908,7 @@ class ProducerStorageTests(unittest.TestCase):
         self.assertEqual(checkpoint["mode"], "PASSIVE")
         wal = self.broker.storage_health()["wal"]
         self.assertFalse(wal["truncate_enabled"])
-        self.assertFalse(wal["vacuum_enabled"])
+        self.assertTrue(wal["vacuum_enabled"])
         self.assertEqual(wal["last_checkpoint"], checkpoint)
         self.assertEqual(wal["effective_wal_autocheckpoint_pages"], 4096)
         self.assertEqual(wal["effective_journal_size_limit_bytes"], 64 * 1024 * 1024)
