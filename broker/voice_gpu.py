@@ -66,7 +66,7 @@ MEMORY_MIB = {
     'voice-gigaam-v1': 900,
     'voice-whisper-gpu-v1': 1500,
     'voice-whisper-gpu-large-v3-v1': 2760,
-    'voice-diarization-v1': 2760,
+    'voice-diarization-v1': 1700,  # measured peak 1337
 }
 
 
