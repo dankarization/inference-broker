@@ -1,5 +1,8 @@
 # Telegram nightly text evaluation — source v1 / partial metadata v2 (prepare-only)
 
+The evaluation is finished and its command-line client is removed (last in
+commit 93b4e94). The broker still accepts the profiles below.
+
 > Idle-residency amendment: fixed TTL values below are normal defaults. With queued GPU voice, only the inference request uses a positive 30s cap; see [latency and evidence tradeoffs](VOICE-LATENCY.md).
 
 ## Ownership and immutable scope

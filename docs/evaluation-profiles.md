@@ -67,8 +67,7 @@ Do not blindly retry uncertain admissions: reconcile by source/external ID at
 hash and source item ID; retained identical jobs return before admission gates.
 Changed requests conflict. Expired tombstones cannot recreate a job. Anonymous
 legacy pilot submissions remain supported but do not provide durable DOC100 keys.
-The stdlib `broker.pilot_client.PilotClient` never automatically replays an unknown
-POST; an empty correlation search is not proof that admission never happened.
+Never replay an unknown POST automatically; an empty correlation search is not proof that admission never happened.
 Pilot job responses additionally expose input hash/bytes for exact recovery after
 terminal payload cleanup. Other sources' legacy serialization is unchanged. The frozen `run-comparison.py` still names OpenClaw profiles; it must
 not be run unchanged. A separately owned evaluator must use these new profile
