@@ -113,9 +113,9 @@ leaves these mutations disabled.
 
 ## Retention-bounded storage
 
-Retention is a second opt-in gate. `retention_enabled` defaults to `false`, so
-deploying the code does not compact existing data. An enabled source must set
-finite values for:
+Retention is on by default: bodies of failed and unacknowledged jobs go after
+7 days, metadata after 90. Set `retention_enabled` to `false` for a source to
+keep everything. An enabled source has finite values for:
 
 - `acked_body_retention_seconds`;
 - `unacked_terminal_retention_seconds`;
@@ -139,7 +139,7 @@ quota, and fails closed when filesystem capacity cannot be read. Idempotent
 replay of an already durable job remains available under disk pressure.
 
 Queued, running, cancel-requested, and still-retryable payloads always remain
-inline and byte-identical. Completed payloads are cleared immediately because a
+byte-identical: inline up to 64 KiB, otherwise in a file under `<db>.bodies/`. Completed payloads are cleared immediately because a
 completed job cannot be retried. A producer-owned completed result remains
 fail-closed until a matching durable ACK; a broker-temporary completed result
 expires after `unacked_terminal_retention_seconds`. Failed/cancelled payloads
