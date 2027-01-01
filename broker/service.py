@@ -324,6 +324,7 @@ class Broker:
         self.llamacpp_executor = llamacpp_executor
         self.strata = None
         self._asr_ready_after = 0.0
+        self._strata_ready_after = 0.0
         self._idle_fence_probe_after = 0.0
         self.asr_release_on_llm_demand = bool(asr_release_on_llm_demand)
         self._asr_release_retry_after = 0.0
@@ -2579,6 +2580,22 @@ class Broker:
             self.ollama.unload(model["name"])
         self._loaded_models_cache = []
 
+    def _strata_ready(self) -> bool:
+        if time.monotonic() < self._strata_ready_after:
+            return False
+        try:
+            if self.strata is not None:
+                self.strata.loaded()
+                return True
+        except Exception as error:
+            LOGGER.warning("Strata is not ready (%s)", type(error).__name__)
+        self._strata_ready_after = time.monotonic() + 30.0
+        try:
+            self.wol.wake()
+        except (OSError, ValueError) as error:
+            LOGGER.warning("Strata wake attempt failed (%s)", type(error).__name__)
+        return False
+
     def _run_strata(self, row, profile) -> dict:
         if self.strata is None:
             raise RuntimeError("Strata is not configured")
@@ -2594,8 +2611,13 @@ class Broker:
         request = {**payload, "model": profile.model, "options": options}
         if row["profile"] != QWEN64_PROFILE:
             return self.strata.run(row["kind"], request, profile.request_timeout_seconds)
-        result = self.strata.describe(request, profile.request_timeout_seconds)
-        result["_broker_execution_evidence"] = strata.evidence(self.strata.status(), self.clock())
+        try:
+            result = self.strata.describe(request, profile.request_timeout_seconds)
+            result["_broker_execution_evidence"] = strata.evidence(self.strata.status(), self.clock())
+        except Exception:
+            # One bad job may be its own fault; give the server time before the next.
+            self._strata_ready_after = time.monotonic() + 300.0
+            raise
         return result
 
     def set_executor_fence(self, request_id, job_id):
@@ -2750,6 +2772,10 @@ class Broker:
                         LOGGER.warning("ASR wake attempt failed (%s)", type(error).__name__)
             if not asr_ready:
                 allowed_sources = permitted - {ASR_PROFILE}
+        if (PROFILES[QWEN64_PROFILE].executor == strata.EXECUTOR
+                and queued_sources & permitted & NEXTCLOUD_SOURCES and not self._strata_ready()):
+            # A long backlog must wait for the server, not fail job by job.
+            allowed_sources = (permitted if allowed_sources is None else allowed_sources) - NEXTCLOUD_SOURCES
         with self.lock, self._claim_transaction():
             if self.queue_paused():
                 return False

@@ -127,7 +127,7 @@ class QueueTests(unittest.TestCase):
         unload = self.log.index(("strata", "/v1/unload", "Bearer secret"))
         self.assertLess(unload, next(i for i, item in enumerate(self.log) if item[0] == "run"))
 
-    def nextcloud(self, **changes):
+    def nextcloud(self, dispatched=True, **changes):
         self.addCleanup(PROFILES.__setitem__, QWEN64_PROFILE, PROFILES[QWEN64_PROFILE])
         take_nextcloud()
         path = Path(self.broker.database).with_name("sources.json")
@@ -137,8 +137,8 @@ class QueueTests(unittest.TestCase):
         job = self.broker.submit(QWEN64_PROFILE, "generate", {
             "prompt": "describe", "images": [PNG], "think": True, "stream": False,
             "options": dict(NEXTCLOUD_CONTRACT["options"]), **changes},
-            source="nextcloud", source_item_id="1", external_id="1")
-        self.assertTrue(self.broker.dispatch_once(frozenset({"nextcloud"}), self.broker.source_policy))
+            source="nextcloud", source_item_id="1", external_id=str(len(self.log)))
+        self.assertEqual(self.broker.dispatch_once(policy=self.broker.source_policy), dispatched)
         return self.broker.nextcloud_projection(self.broker.status(job["id"]))
 
     def test_nextcloud_answer_names_the_model_that_ran(self):
@@ -153,6 +153,18 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.body["chat_template_kwargs"], {"enable_thinking": True})
         with self.assertRaises(ValueError):
             self.nextcloud(options={"num_ctx": 1, "num_predict": 1, "temperature": 0})
+
+    def test_backlog_waits_while_strata_is_down(self):
+        server, self.broker.strata = self.broker.strata, StrataHTTP("http://127.0.0.1:9", "secret")
+        self.assertEqual(self.nextcloud(dispatched=False)["state"], "queued")
+        self.broker.strata, self.broker._strata_ready_after = server, 0
+        self.assertTrue(self.broker.dispatch_once(policy=self.broker.source_policy))
+
+    def test_backlog_pauses_after_a_failed_job(self):
+        self.status = 503
+        self.assertEqual(self.nextcloud()["state"], "failed")
+        self.status = 200
+        self.assertEqual(self.nextcloud(dispatched=False)["state"], "queued")
 
     def test_foreign_words_are_asked_about_once(self):
         asked = lambda: sum(item[:2] == ("strata", "/v1/chat/completions") for item in self.log)
