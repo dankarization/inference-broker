@@ -11,7 +11,7 @@ RUNTIME_REVISION = 'NeMo-Speech.cpp/v0.3.0/windows-x86_64-cuda'
 OPTIONS = {'model_revision': REVISION, 'runtime_revision': RUNTIME_REVISION,
            'runtime_archive_sha256': PORTABLE_SHA256, 'weights_sha256': WEIGHTS_SHA256,
            'preset': 'v3-offline', 'device': 'cuda:0', 'max_speakers': 8}
-MAX_AUDIO_BYTES = 32 * 1024 * 1024
+MAX_AUDIO_BYTES = 256 * 1024 * 1024
 MAX_SECONDS = 7200
 TIMEBASE = 'decoded_audio_seconds'
 

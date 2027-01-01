@@ -16,9 +16,9 @@ from . import voice_cpu, voice_contour
 from . import diarization_contract as diarization
 import hashlib
 
-MAX_AUDIO_BYTES = 8 * 1024 * 1024
-# Bounded whole-source contour only (2h 24kbit/s Opus < 22 MiB).
-MAX_CONTOUR_AUDIO_BYTES = 32 * 1024 * 1024
+# Two hours of 16 kHz mono PCM. Only memory limits it: base64 JSON is parsed whole.
+MAX_AUDIO_BYTES = 256 * 1024 * 1024
+MAX_RESULT_BYTES = 32 * 1024 * 1024
 # Supported faster-whisper tokenizer codes (not a claim of per-model capability).
 # Reject invalid codes before GPU custody/upload; Windows also validates them.
 WHISPER_LANGUAGES = frozenset('af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht hu hy id is it ja jw ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh yue'.split())
@@ -32,11 +32,17 @@ _HTTP_WORKERS = {
     'voice-whisper-gpu-large-v3-v1': ('WHISPER_LARGE', '', 'whisper-large-v3-mainpc-cuda'),
 }
 
+# The same jobs on the broker's own machine. Its models stay loaded.
+_LAPTOP_WORKERS = {
+    'voice-gigaam-v1': ('LAPTOP_GIGAAM', 'gigaam-v3-e2e-rnnt'),
+    'voice-whisper-gpu-v1': ('LAPTOP_WHISPER', 'whisper-medium-q8-laptop-vulkan'),
+}
 
-def validate(payload, profile, *, _contour_transport=False):
+
+def validate(payload, profile):
     if profile == voice_contour.PROFILE:
         payload = voice_contour.validate(payload)
-        validate({k:payload[k] for k in ("audio_base64","filename")}, 'voice-gigaam-v1', _contour_transport=True)
+        validate({k:payload[k] for k in ("audio_base64","filename")}, 'voice-gigaam-v1')
         return payload
     allowed = ({"audio_base64", "filename", "diarization"} if profile == diarization.PROFILE
                else {"audio_base64", "filename", "response_format"} if profile == voice_cpu.PROFILE
@@ -44,7 +50,7 @@ def validate(payload, profile, *, _contour_transport=False):
     if not isinstance(payload, dict) or set(payload) - allowed:
         raise ValueError("voice payload requires only audio_base64 and filename")
     encoded, filename = payload.get("audio_base64"), payload.get("filename")
-    limit = diarization.MAX_AUDIO_BYTES if profile == diarization.PROFILE else MAX_CONTOUR_AUDIO_BYTES if _contour_transport else MAX_AUDIO_BYTES
+    limit = voice_cpu.MAX_AUDIO if profile == voice_cpu.PROFILE else MAX_AUDIO_BYTES
     if not isinstance(encoded, str) or len(encoded) > ((limit + 2) // 3) * 4:
         raise ValueError("voice audio exceeds limit or is not base64")
     try:
@@ -100,12 +106,50 @@ def open_worker(profile, request, timeout):
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=timeout)
 
 
-def execute(profile, payload, timeout, *, _contour_transport=False):
-    validate(payload, profile, _contour_transport=_contour_transport)
+def laptop_worker(profile):
+    """(url, token, model) of the laptop worker for this profile, or None."""
+    if profile not in _LAPTOP_WORKERS:
+        return None
+    prefix, model = _LAPTOP_WORKERS[profile]
+    url = os.environ.get('BROKER_' + prefix + '_URL', '').rstrip('/')
+    token = os.environ.get('BROKER_' + prefix + '_TOKEN', '')
+    return (url, token, model) if url and token else None
+
+
+def laptop_status(profile):
+    url, token, model = laptop_worker(profile)
+    request = urllib.request.Request(url + '/v1/status', headers={'Authorization': 'Bearer ' + token})
+    with urllib.request.urlopen(request, timeout=3) as response:
+        status = json.loads(response.read(65536))
+    if status.get('model') != model or status.get('status') != 'ready':
+        raise RuntimeError('laptop voice worker is not ready')
+    return status
+
+
+def execute_laptop(profile, payload, timeout):
+    validate(payload, profile)
+    worker = laptop_worker(profile)
+    if worker is None:
+        raise voice_contour.BackendUnconfigured('laptop voice worker is not configured')
+    url, token, model = worker
+    query = ''
+    if payload.get('language') and profile != 'voice-gigaam-v1':
+        query = '?' + urllib.parse.urlencode({'language': payload['language']})
+    request = urllib.request.Request(
+        url + '/v1/transcribe' + query, data=base64.b64decode(payload['audio_base64']), method='POST',
+        headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/octet-stream',
+                 'Accept': 'application/json', 'X-Filename': payload['filename']})
+    return _checked_text(_send(profile, request, timeout), model)
+
+
+def execute(profile, payload, timeout):
+    validate(payload, profile)
     if profile==voice_contour.PROFILE:
         def windows(model_profile, audio_payload, remaining):
-            return execute(model_profile, audio_payload, remaining, _contour_transport=True)
-        return voice_contour.execute(payload,timeout,windows)
+            return execute(model_profile, audio_payload, remaining)
+        def laptop(model_profile, audio_payload, remaining):
+            return execute_laptop(model_profile, audio_payload, remaining)
+        return voice_contour.execute(payload,timeout,windows,laptop)
     audio = base64.b64decode(payload['audio_base64'])
     if profile == 'voice-wyoming-v1':
         return _wyoming(audio, timeout)
@@ -133,37 +177,46 @@ def execute(profile, payload, timeout, *, _contour_transport=False):
             'Authorization': 'Bearer ' + token, 'Content-Type': 'application/octet-stream',
             'Accept': 'application/json', 'X-Filename': payload['filename'],
             **({'X-Request-Id':claim.request_id} if claim else {}),
+            **({'X-Previous-Request-Id':claim.previous_id} if claim and claim.previous_id else {}),
         })
-        try:
-            transport_timeout=claim.remaining() if claim else timeout
-            if claim:claim.upload_started=True
-            if guard:guard.worker_calls+=1
-            with guard.span('worker_http') if guard else nullcontext():
-                with open_worker(profile, request, transport_timeout) as response:
-                    raw = response.read(2 * 1024 * 1024 + 1)
-                    if len(raw) > 2 * 1024 * 1024:
-                        raise voice_contour.BackendRejected('voice worker response exceeds bound')
-                    result = json.loads(raw)
-        except urllib.error.HTTPError as exc:
-            # Preserve only worker-owned enumerated diagnostics, not raw response
-            # text, credentials, transcript content or arbitrary exception details.
-            code = 'backend_rejected'
-            try:
-                raw = exc.read(4097)
-                data = json.loads(raw) if len(raw) <= 4096 else None
-                if isinstance(data,dict):
-                    for field in ('detail','error'):
-                        candidate = data.get(field)
-                        if isinstance(candidate,str) and candidate in voice_contour.SAFE_WORKER_CODES:
-                            code = candidate
-                            break
-            except (OSError,ValueError):
-                pass
-            finally:
-                exc.close()
-            raise voice_contour.BackendRejected(code) from None
+        transport_timeout=claim.remaining() if claim else timeout
+        if claim:claim.upload_started=True
+        if guard:guard.worker_calls+=1
+        with guard.span('worker_http') if guard else nullcontext():
+            result = _send(profile, request, transport_timeout)
     if profile == diarization.PROFILE:
         return diarization.validate_result(result, hashlib.sha256(audio).hexdigest())
+    return _checked_text(result, required_model)
+
+
+def _send(profile, request, timeout):
+    try:
+        with open_worker(profile, request, timeout) as response:
+            raw = response.read(MAX_RESULT_BYTES + 1)
+            if len(raw) > MAX_RESULT_BYTES:
+                raise voice_contour.BackendRejected('voice worker response exceeds bound')
+            return json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        # Preserve only worker-owned enumerated diagnostics, not raw response
+        # text, credentials, transcript content or arbitrary exception details.
+        code = 'backend_rejected'
+        try:
+            raw = exc.read(4097)
+            data = json.loads(raw) if len(raw) <= 4096 else None
+            if isinstance(data,dict):
+                for field in ('detail','error'):
+                    candidate = data.get(field)
+                    if isinstance(candidate,str) and candidate in voice_contour.SAFE_WORKER_CODES:
+                        code = candidate
+                        break
+        except (OSError,ValueError):
+            pass
+        finally:
+            exc.close()
+        raise voice_contour.BackendRejected(code) from None
+
+
+def _checked_text(result, required_model):
     if not isinstance(result, dict) or not isinstance(result.get('text'), str):
         raise voice_contour.BackendRejected('voice worker returned invalid result')
     if required_model is not None and result.get('model') != required_model:

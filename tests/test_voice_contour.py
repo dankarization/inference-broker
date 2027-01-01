@@ -73,21 +73,29 @@ class ContourTests(unittest.TestCase):
         self.assertEqual(out['segments'][0]['end'],2911.424)
         cpu.assert_not_called()
 
-    def test_contour_audio_bound_does_not_expand_legacy_voice_admission(self):
-        # Scale bounds down in this unit test; no materialized audio/model/cache.
-        p=payload(audio_base64=base64.b64encode(b'x'*16).decode())
-        with patch.object(voice,'MAX_AUDIO_BYTES',8), patch.object(voice,'MAX_CONTOUR_AUDIO_BYTES',32):
-            self.assertEqual(voice.validate(p,c.PROFILE)['filename'],'audio.ogg')
+    def test_one_audio_limit_for_every_profile(self):
+        audio=lambda n:base64.b64encode(b'x'*n).decode()
+        with patch.object(voice,'MAX_AUDIO_BYTES',32):
+            self.assertEqual(voice.validate(payload(audio_base64=audio(32)),c.PROFILE)['filename'],'audio.ogg')
+            voice.validate({'filename':'audio.ogg','audio_base64':audio(32)},'voice-whisper-gpu-v1')
             with self.assertRaises(ValueError):
-                voice.validate({'filename':'audio.ogg','audio_base64':p['audio_base64']},
-                    'voice-whisper-gpu-large-v3-v1')
-            with self.assertRaises(ValueError):
-                voice.validate(payload(audio_base64=base64.b64encode(b'x'*33).decode()),c.PROFILE)
+                voice.validate(payload(audio_base64=audio(33)),c.PROFILE)
+
+    def test_laptop_goes_first_and_a_failure_moves_on(self):
+        p=payload(local_only=True)
+        good=Mock(return_value={'text':'hello','segments':[{'start':0.,'end':1.,'text':'hello'}]})
+        with patch.object(c,'cpu') as cpu:
+            self.assertEqual(c.execute(p,10,Mock(),good)['contour']['tier'],'laptop')
+            cpu.assert_not_called()
+            cpu.return_value={'text':'cpu text','segments':[]}
+            out=c.execute(dict(p,response_format='text'),10,Mock(),Mock(side_effect=TimeoutError()))
+        self.assertEqual(out['contour']['tier'],'cpu')
+        self.assertEqual(out['contour']['attempts'][0]['tier'],'laptop')
 
     def test_contour_large_transport_retains_same_executor_and_validates_full_response(self):
         p=payload(audio_base64=base64.b64encode(b'x'*16).decode(),
             source_duration_seconds=2911.424,windows_model='large',local_only=True)
-        with patch.object(voice,'MAX_AUDIO_BYTES',8),patch.object(voice,'MAX_CONTOUR_AUDIO_BYTES',32), \
+        with patch.object(voice,'MAX_AUDIO_BYTES',16), \
                 patch.dict(os.environ,{'BROKER_WHISPER_LARGE_URL':'http://127.0.0.1:18083',
                     'BROKER_WHISPER_LARGE_TOKEN':'synthetic'},clear=True), \
                 patch('urllib.request.urlopen',return_value=io.BytesIO(json.dumps(result('whisper-large-v3-mainpc-cuda')).encode())) as http:

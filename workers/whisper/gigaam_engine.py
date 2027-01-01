@@ -448,6 +448,12 @@ class GigaAMEngine:
         )
         self._torch = torch
 
+    def _reset_memory_peak(self) -> None:
+        self._torch.cuda.reset_peak_memory_stats(self._torch.cuda.current_device())
+
+    def _memory_peak(self) -> int:
+        return int(self._torch.cuda.max_memory_allocated(self._torch.cuda.current_device()))
+
     def transcribe(
         self,
         source: Path,
@@ -513,9 +519,7 @@ class GigaAMEngine:
         )
         ensure_before_deadline(deadline)
         self._ensure_model()
-        assert self._torch is not None
-        device = self._torch.cuda.current_device()
-        self._torch.cuda.reset_peak_memory_stats(device)
+        self._reset_memory_peak()
         lines: list[str] = []
         segments: list[dict[str, Any]] = []
         for window in windows:
@@ -558,5 +562,5 @@ class GigaAMEngine:
             "text": transcript,
             "segments": segments,
             "runtime_seconds": round(time.monotonic() - started, 3),
-            "gpu_memory_peak_bytes": int(self._torch.cuda.max_memory_allocated(device)),
+            "gpu_memory_peak_bytes": self._memory_peak(),
         }

@@ -213,7 +213,7 @@ class WhisperGPUEngine:
                     if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (1, 2, 16000, 'NONE'):
                         raise CandidateRejected('recording_pcm_required')
                     input_samples = wav.getnframes()
-                if not 0 < input_samples <= 240 * 16000:
+                if not 0 < input_samples <= max_audio_seconds * 16000:
                     raise CandidateRejected('recording_part_bound')
                 input_sha = hashlib.sha256(Path(source).read_bytes()).hexdigest()
             Path(work_dir).mkdir(parents=True, exist_ok=True)

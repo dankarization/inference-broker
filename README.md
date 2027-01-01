@@ -7,14 +7,14 @@
 
 One queue for everything that needs the local GPU. Programs send jobs over HTTP;
 the broker keeps them in SQLite, decides who goes next, wakes the GPU machine and
-runs one job at a time on Ollama, Strata or a voice worker.
+runs one language model job at a time and voice jobs beside it.
 
 ```mermaid
 flowchart LR
     P["Programs"] --> A["HTTP"]
     A --> Q[("SQLite: jobs, attempts, events")]
     Q --> S["Scheduler"]
-    S -->|one job at a time| O["Ollama"]
+    S -->|one at a time| O["Ollama"]
     S --> T["Strata"]
     S --> V["Voice workers"]
     Q --> D["Dashboard and forecast"]

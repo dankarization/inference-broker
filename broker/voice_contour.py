@@ -140,7 +140,7 @@ def cloud(audio,payload,timeout):
     return result
 
 
-def execute(payload,timeout,windows):
+def execute(payload,timeout,windows,laptop=None):
     import time
     from .voice_cpu import CPUAdmissionRejected, CPUJobFailed
     payload=validate(payload);audio=base64.b64decode(payload['audio_base64'],validate=True)
@@ -156,6 +156,18 @@ def execute(payload,timeout,windows):
         result=dict(result,contour={'schema':'voice-contour-v1','tier':tier,'local_only':payload['local_only'],
             'requested_language':payload['language'],'windows_model':payload['windows_model'], 'attempts':trace+[{'tier':tier,'status':'success'}]})
         return result
+    if (laptop is not None and payload['windows_model'] in {'medium','gigaam'}
+            and payload['source_duration_seconds']<=CPU_MAX_SECONDS
+            and (payload['windows_model']!='gigaam' or payload['language'] in {'auto','ru'})):
+        sub={'audio_base64':payload['audio_base64'],'filename':payload['filename']}
+        if payload['language']!='auto':sub['language']=payload['language']
+        try:
+            return finish(laptop(WINDOWS[payload['windows_model']],sub,remaining()),'laptop')
+        except BackendUnconfigured:pass
+        except Exception as exc:
+            # A repeated free local run does no harm, so go on even after a timeout.
+            trace.append({'tier':'laptop','status':'failed','reason':'laptop_worker_unavailable',
+                'error_code':getattr(exc,'safe_code','backend_rejected')})
     if payload['source_duration_seconds']>CPU_MAX_SECONDS:
         trace.append({'tier':'cpu','status':'skipped','reason':'source_duration_gate'})
     elif payload['language']!='auto':
