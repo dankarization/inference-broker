@@ -83,14 +83,14 @@ voice/ASR executors. Обязательные source, correlation, media, schema
 | Nextcloud | source=nextcloud, профиль из NEXTCLOUD_PROFILES, generate, external_id и source_item_id; prompt, 1..4 base64 images и точные adapter options; verify-gemma26 дополнительно требует think=false и точные identities/settings; [compat.py](../broker/compat.py#L420) |
 | Local voice | source=local-voice, профиль из VOICE_PROFILE_NAMES, transcribe, [voice payload](../broker/voice.py); CPU voice требует оба correlation ID |
 | stt-whisper | Только отдельный authenticated ASR API; executor должен быть настроен; legacy HTTP mutations запрещены |
-| syncopia-memory-qwen38 | source=syncopia-telegram-memory; messages/schema/thinking проверяет validate_syncopia_memory_payload; сервер нормализует tools=[], stream=false |
+| syncopia-memory-qwen4 (Qwen4 на Strata; прежний syncopia-memory-qwen38) | source=syncopia-telegram-memory; messages/schema/thinking проверяет validate_syncopia_memory_payload; сервер нормализует tools=[], stream=false |
 | syncopia-memory-qwen38-128k-v1 | source=syncopia-telegram-memory, chat, оба ID и producer_storage; normalize_request в [syncopia_daily.py](../broker/syncopia_daily.py) |
-| olya-vision-gemma / olya-vision-qwen | source=olya-vision; prompt, images, format (JSON Schema) и model contract в validate_olya_vision_payload |
-| olya-decision-qwen38 | source=olya-decision; prompt и format (JSON Schema), text-only; validate_olya_decision_payload |
+| olya-vision-qwen4 (Qwen4 на Strata; прежние olya-vision-gemma / olya-vision-qwen) | source=olya-vision; prompt, images, format (JSON Schema) и model contract в validate_olya_vision_payload |
+| olya-decision-qwen4 (Qwen4 на Strata; прежний olya-decision-qwen38) | source=olya-decision; prompt и format (JSON Schema), text-only; validate_olya_decision_payload |
 | shutterstock-canary / shutterstock-video | source совпадает с профилем; prompt/media/format проверяют одноимённые validate_* в compat.py |
 | uncensored-eval-* | source=uncensored-eval; text-only, без draft/MTP параметров |
 
-Для olya/shutterstock/syncopia-memory-qwen38 submit не добавляет самостоятельной
+Для olya/shutterstock/syncopia-memory-* submit не добавляет самостоятельной
 проверки kind=chat/generate: не следует выдавать намерение адаптера за HTTP guard.
 
 ### Регистрация source

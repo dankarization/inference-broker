@@ -868,7 +868,7 @@ class Broker:
                 payload = validate_shutterstock_video_payload(payload)
             except CompatibilityError as exc:
                 raise ValueError(str(exc)) from exc
-        if profile in {"olya-vision-gemma", "olya-vision-qwen"}:
+        if profile in {"olya-vision-gemma", "olya-vision-qwen", "olya-vision-qwen4"}:
             if source != "olya-vision":
                 raise ValueError("Olya vision profiles must use their dedicated source")
             try:
@@ -878,7 +878,7 @@ class Broker:
                 })
             except CompatibilityError as exc:
                 raise ValueError(str(exc)) from exc
-        if profile == "olya-decision-qwen38":
+        if profile in {"olya-decision-qwen38", "olya-decision-qwen4"}:
             if source != "olya-decision":
                 raise ValueError("Olya decision profile must use its dedicated source")
             try:
@@ -892,7 +892,7 @@ class Broker:
             payload = syncopia_summary.prepare(
                 profile, source, kind, legacy_payload, model, options,
                 external_id, source_item_id, producer_storage)
-        if profile == "syncopia-memory-qwen38":
+        if profile in {"syncopia-memory-qwen38", "syncopia-memory-qwen4"}:
             if source != "syncopia-telegram-memory":
                 raise ValueError("Syncopia memory profile must use its dedicated source")
             try:

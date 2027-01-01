@@ -216,6 +216,28 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(job["state"], "failed")
         self.assertIn("HTTP 503", job["error"])
 
+    def test_olya_and_syncopia_contracts_run_on_strata(self):
+        schema = {"type": "object"}
+        text = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+        for source, profile, kind, payload, think in (
+                ("olya-vision", "olya-vision-qwen4", "generate",
+                 {"prompt": "p", "images": [PNG], "format": schema}, True),
+                ("olya-decision", "olya-decision-qwen4", "generate", {"prompt": "p", "format": schema}, True),
+                ("syncopia-telegram-memory", "syncopia-memory-qwen4", "chat",
+                 {"messages": text, "format": schema}, False)):
+            with self.subTest(profile=profile):
+                self.texts = ["{}"]
+                # Clients name the model in the payload, as with the old profiles.
+                job = self.broker.submit(profile, kind, {"model": MODEL, **payload}, source=source,
+                                         external_id=profile, source_item_id="1")
+                self.assertTrue(self.broker.dispatch_once())
+                job = self.broker.status(job["id"])
+                self.assertEqual((job["state"], job["result"]["model"]), ("completed", MODEL), job["error"])
+                self.assertEqual(self.body["response_format"]["json_schema"]["schema"], schema)
+                self.assertEqual(self.body["chat_template_kwargs"]["enable_thinking"], think)
+                with self.assertRaises(ValueError):
+                    self.broker.submit(profile, kind, {"model": MODEL, **payload}, source="openclaw")
+
     def test_bad_json_is_asked_about_once(self):
         self.texts = ["bad json", "{}"]
         self.assertEqual(self.ask()["result"]["message"]["content"], "{}")

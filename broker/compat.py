@@ -201,7 +201,22 @@ def submit_shutterstock_video(broker: Any, request: Any) -> dict[str, Any]:
 OLYA_VISION_PROFILES = {
     "gemma4:12b": ("olya-vision-gemma", False),
     "qwen3-vl:30b": ("olya-vision-qwen", "max"),
+    PROFILES["olya-vision-qwen4"].model: ("olya-vision-qwen4", True),
 }
+# Text contracts that exist for the old and the new model.
+OLYA_DECISION_PROFILES = {PROFILES[name].model: name for name in (
+    "olya-decision-qwen38", "olya-decision-qwen4")}
+SYNCOPIA_MEMORY_PROFILES = {PROFILES[name].model: name for name in (
+    "syncopia-memory-qwen38", "syncopia-memory-qwen4")}
+
+
+def _by_model(profiles: dict[str, str], request: Any, message: str) -> str:
+    if not isinstance(request, dict):
+        raise CompatibilityError("request must be a JSON object")
+    model = request.get("model")
+    if not isinstance(model, str) or model not in profiles:
+        raise CompatibilityError(message)
+    return profiles[model]
 
 
 def validate_olya_vision_payload(request: Any) -> tuple[str, dict[str, Any]]:
@@ -269,12 +284,9 @@ def submit_olya_vision(broker: Any, request: Any) -> dict[str, Any]:
 
 
 def validate_olya_decision_payload(request: Any) -> dict[str, Any]:
-    """Validate the text-only Olya decision contract for pinned Qwen 3.8."""
-    if not isinstance(request, dict):
-        raise CompatibilityError("request must be a JSON object")
-    profile = PROFILES["olya-decision-qwen38"]
-    if request.get("model") != profile.model:
-        raise CompatibilityError("model must match the Olya decision profile")
+    """Validate the text-only Olya decision contract."""
+    profile = PROFILES[_by_model(OLYA_DECISION_PROFILES, request,
+                                 "model must match the Olya decision profile")]
     prompt = request.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 96_000:
         raise CompatibilityError("prompt must be a non-empty string up to 96000 characters")
@@ -305,7 +317,7 @@ def submit_olya_decision(broker: Any, request: Any) -> dict[str, Any]:
     payload = validate_olya_decision_payload(request)
     try:
         return broker.submit(
-            "olya-decision-qwen38",
+            OLYA_DECISION_PROFILES[request["model"]],
             "generate",
             payload,
             source="olya-decision",
@@ -318,11 +330,8 @@ def submit_olya_decision(broker: Any, request: Any) -> dict[str, Any]:
 
 def validate_syncopia_memory_payload(request: Any) -> dict[str, Any]:
     """Validate schema extraction or explicit low-thinking freeform summaries."""
-    if not isinstance(request, dict):
-        raise CompatibilityError("request must be a JSON object")
-    profile = PROFILES["syncopia-memory-qwen38"]
-    if request.get("model") != profile.model:
-        raise CompatibilityError("model must match the Syncopia memory profile")
+    profile = PROFILES[_by_model(SYNCOPIA_MEMORY_PROFILES, request,
+                                 "model must match the Syncopia memory profile")]
     messages = request.get("messages")
     if not _valid_messages(messages):
         raise CompatibilityError("messages must be a non-empty role/content array")
@@ -371,7 +380,7 @@ def submit_syncopia_memory(broker: Any, request: Any) -> dict[str, Any]:
     payload = validate_syncopia_memory_payload(request)
     try:
         return broker.submit(
-            "syncopia-memory-qwen38",
+            SYNCOPIA_MEMORY_PROFILES[request["model"]],
             "chat",
             payload,
             source="syncopia-telegram-memory",
