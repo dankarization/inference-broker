@@ -2378,6 +2378,15 @@ class Broker:
             cycle = self._new_time_cycle(available, policy, now, cycle, active_batches=active_batches, reference_cycle=reference_cycle)
         elif new_sources:
             cycle = self._new_time_cycle(available, policy, now, cycle, preserve_current=True, active_batches=active_batches, reference_cycle=reference_cycle)
+        elif current in existing:
+            # A more urgent source that still has budget goes next, not after
+            # the whole turn of a source with an endless backlog.
+            urgent = [s for s in available if s in existing
+                      and existing[s]["weight"] < existing[current]["weight"]
+                      and self._budget_remaining(existing[s])]
+            if urgent:
+                cycle["current"] = min(urgent, key=lambda s: (
+                    existing[s]["weight"], available[s]["created"], s))
 
         boundary = cycle.pop("boundary_source", None)
         selected_source = boundary if boundary in available else cycle.get("current")
