@@ -1261,7 +1261,13 @@ class Broker:
                 "WHERE job_id=? AND producer_attempt_id IS NOT NULL", (job_id,),
             ).fetchone() is not None
 
-    def _job(self, row):
+    def status_without_payload(self, job_id: str) -> dict | None:
+        """A job for polling: the request is replaced by its hash."""
+        with self.lock:
+            row = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            return self._job(row, payload=False) if row else self.storage.tombstone_status(job_id)
+
+    def _job(self, row, payload=True):
         data = dict(row)
         data.pop("priority", None)  # inert historic column is never public
         data.pop("lane", None)
@@ -1273,11 +1279,15 @@ class Broker:
             # Exact durable client correlation survives terminal payload cleanup.
             data["input_hash"] = row["input_hash"]
             data["input_bytes"] = row["input_bytes"]
-        try:
-            data["payload"] = json.loads(self.bodies.load(data["id"], data["payload"]))
-        except BodyUnavailable:
-            data["payload"] = {}
-        if data["profile"] == voice.voice_cpu.PROFILE and data["payload"] == {}:
+        if not payload:
+            data.pop("payload")
+            data["input_hash"] = row["input_hash"]
+        else:
+            try:
+                data["payload"] = json.loads(self.bodies.load(data["id"], data["payload"]))
+            except BodyUnavailable:
+                data["payload"] = {}
+        if data["profile"] == voice.voice_cpu.PROFILE and data.get("payload") == {}:
             data.pop("payload")  # terminal cleanup: correlate using the original input_hash
         if data.get("result_json") is not None:
             data["result"] = json.loads(data.pop("result_json"))
