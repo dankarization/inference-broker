@@ -9,6 +9,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, ProxyHandler, build_opener
 
+from broker.llamacpp import MODEL as LLAMACPP_MODEL
 from broker.http import openclaw_wait_seconds, serve
 from broker.openclaw import MODEL, normalize_request
 from broker.profiles import (OPENCLAW_LEGACY_PROFILE_NAMES, OPENCLAW_PROFILE_NAMES,
@@ -162,8 +163,13 @@ class OpenClawRouteTests(unittest.TestCase):
             # Live 2026-11-09 MAIN-PC artifacts and their /api/show ceilings.
             "deepseek-ocr:latest": (8_192, 2_048, True),
             "glm-ocr:latest": (131_072, 8_192, True),
+            "qwen4:35b-a3b-q4_K_M": (65_536, 8_192, True),
+            "qwen4:35b-a3b-q4_K_M-longprobe-v1": (524_288, 131_072, True),
+            LLAMACPP_MODEL: None,
         }
         self.assertEqual(set(OPENCLAW_PROFILES_BY_MODEL), set(cases))
+        # The llama.cpp lane has its own executor and its own tests.
+        del cases[LLAMACPP_MODEL]
         for model, (context, output, vision) in cases.items():
             with self.subTest(model=model):
                 profile = OPENCLAW_PROFILES_BY_MODEL[model]
@@ -565,7 +571,10 @@ class NativeWaitBudgetTests(unittest.TestCase):
             if name == "openclaw-gemma4-26b":
                 self.assertEqual(profile.request_timeout_seconds, 3600)
                 self.assertEqual(openclaw_wait_seconds(profile), 3900)
-            elif name == "openclaw-bolt-e4b":
+            elif name == "openclaw-qwen4-longprobe-v1":
+                self.assertEqual(profile.request_timeout_seconds, 7200)
+                self.assertEqual(openclaw_wait_seconds(profile), 7500)
+            elif name in {"openclaw-bolt-e4b", "openclaw-qwen4"}:
                 self.assertEqual(profile.request_timeout_seconds, 1800)
                 self.assertEqual(openclaw_wait_seconds(profile), 2100)
             elif name.startswith("uncensored-eval-"):

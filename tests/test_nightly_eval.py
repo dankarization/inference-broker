@@ -175,7 +175,9 @@ class NightlyTests(unittest.TestCase):
                         'occupancy_max_jobs', 'occupancy_peak_vram_bytes', 'occupancy_evidence'}
         from broker.syncopia_summary import MODELS as SUMMARY_MODELS
         # Dedicated summaries are additive; retain the original catalogue hash.
-        added_profiles = {'openclaw-deepseek-ocr', 'openclaw-glm-ocr'} | set(SUMMARY_MODELS)
+        added_profiles = {'openclaw-deepseek-ocr', 'openclaw-glm-ocr', 'openclaw-qwen4',
+                          'openclaw-qwen4-longprobe-v1', 'inkling-llamacpp-v1',
+                          'openclaw-inkling-llamacpp-v1'} | set(SUMMARY_MODELS)
         old = {k: {field: value for field, value in asdict(v).items() if field not in added_fields}
                for k, v in PROFILES.items()
                if k not in NIGHTLY_PROFILE_NAMES and k != DAILY_PROFILE and k not in VOICE_PROFILE_NAMES

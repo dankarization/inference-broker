@@ -165,4 +165,17 @@ class OllamaHTTP:
         # it is never sent to Ollama or accepted from the public API.
         payload = dict(request)
         timeout_seconds = payload.pop("_broker_timeout_seconds", None)
-        return self._request("/api/" + kind, payload, timeout_seconds)
+        result = self._request("/api/" + kind, payload, timeout_seconds)
+        # A cut-off or foreign answer must never be stored as a finished job.
+        if (not isinstance(result, dict) or result.get("done") is not True
+                or result.get("error") or result.get("model") != payload.get("model")):
+            raise RuntimeError("Ollama response is incomplete or from another model")
+        if kind == "chat":
+            message = result.get("message")
+            valid = (isinstance(message, dict) and message.get("role") == "assistant"
+                     and isinstance(message.get("content"), str))
+        else:
+            valid = isinstance(result.get("response"), str)
+        if not valid:
+            raise RuntimeError("Ollama response has no usable body")
+        return result

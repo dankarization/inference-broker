@@ -23,6 +23,7 @@ HEARTBEAT_SECONDS = 2
 class OpenClawRequestError(ValueError):
     pass
 
+QWEN4_PROFILES = frozenset({"openclaw-qwen4", "openclaw-qwen4-longprobe-v1"})
 
 def _json_size(value: Any) -> int:
     try:
@@ -140,6 +141,11 @@ def normalize_request(request: Any, profile_override=None) -> dict:
         or isinstance(think, str) and think in {"low", "medium", "high", "max"}
     ):
         raise OpenClawRequestError("unsupported thinking level")
+    if profile.name in QWEN4_PROFILES:
+        # Other thinking levels were never approved for these models.
+        think = request.get("think", False)
+        if think is not False and think != "low":
+            raise OpenClawRequestError("Qwen4 think must be false or low")
     if profile_name == "openclaw-bolt-e4b" and "think" in request and type(think) is not bool:
         raise OpenClawRequestError("Bolt E4B think must be boolean; levels/budgets are unsupported")
     format_value = request.get("format")

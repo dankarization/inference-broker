@@ -88,6 +88,11 @@ PROFILES = {
                                 request_timeout_seconds=900, max_images=16),
     "openclaw-nemotron3": Profile("openclaw-nemotron3", "nemotron3:33b", 131_072, 8_192, 300,
                                  request_timeout_seconds=900, max_images=16),
+    "openclaw-qwen4": Profile("openclaw-qwen4", "qwen4:35b-a3b-q4_K_M", 65_536, 8_192, 300,
+                             request_timeout_seconds=1800, max_images=16),
+    "openclaw-qwen4-longprobe-v1": Profile(
+        "openclaw-qwen4-longprobe-v1", "qwen4:35b-a3b-q4_K_M-longprobe-v1", 524_288, 131_072, 300,
+        request_timeout_seconds=7200, max_images=16),
     "openclaw-unc-rvn-iq2xxs": Profile("openclaw-unc-rvn-iq2xxs", "qwen3.8:unc-rvn-iq2xxs",
                                       262_144, 16_384, 300, request_timeout_seconds=900),
     "openclaw-ministral3": Profile("openclaw-ministral3", "frob/ministral-3:14b-thinking-q4_K_M",
@@ -240,6 +245,7 @@ for _name, _model in (
 _OPENCLAW_ROUTE_PROFILE_NAMES = (
     LLAMACPP_CHAT_PROFILE,
     "openclaw", "openclaw-gemma4", "openclaw-qwen3-vl", "openclaw-nemotron3",
+    "openclaw-qwen4", "openclaw-qwen4-longprobe-v1",
     "openclaw-unc-rvn-iq2xxs", "openclaw-ministral3", "openclaw-nemotron-nano",
     "openclaw-gemma4-26b", "openclaw-bolt-e4b", "openclaw-qwen3-vl-2b",
     "openclaw-deepseek-ocr", "openclaw-glm-ocr",
