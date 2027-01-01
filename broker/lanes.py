@@ -1,11 +1,11 @@
-"""Voice jobs run beside the language model, one thread per voice worker.
+"""One thread per voice worker, next to the language model's dispatcher.
 
 Lane "llm" keeps the old rule: one Strata or Ollama job at a time. Every other
-lane is one worker and takes its own jobs in order. Two workers also exist on
-the laptop; short recordings go there first, because its models stay loaded.
+lane is one worker and takes its own jobs in order. The video card is used in
+turns: either the language model or all voice workers together. Short recordings
+go to the laptop's workers and do not touch the card.
 """
 from contextlib import contextmanager
-import json
 import logging
 import os
 import threading
@@ -30,10 +30,10 @@ VOICE_LANES = {
 assert {p for profiles in VOICE_LANES.values() for p in profiles} == VOICE_PROFILE_NAMES
 TWIN = {"laptop-gigaam": "gpu-gigaam", "gpu-gigaam": "laptop-gigaam",
         "laptop-whisper": "gpu-whisper", "gpu-whisper": "laptop-whisper"}
-# Encoded upload size: about 24 s of WAV or 4 minutes of Opus.
-LAPTOP_FIRST_BYTES = 1_000_000
-# About 12 minutes of WAV, 3-4 minutes of work. Longer audio waits for the GPU.
-LAPTOP_MAX_BYTES = 32_000_000
+# The laptop needs about 1/4 of the length with Whisper and 1/14 with GigaAM.
+LAPTOP_FIRST_SECONDS = 300
+LAPTOP_MAX_SECONDS = 900
+MAX_LAPTOP_WAIT_SECONDS = 180
 PROBE_SECONDS = 30.0
 
 
@@ -47,15 +47,15 @@ def active_lanes():
 
 
 class GpuMemory:
-    """Who may use the video memory that the language model leaves free.
+    """Who uses the video card: one language model job or several voice jobs.
 
-    Requests are served in order, so a job that needs the whole card (Ollama)
-    is not overtaken for ever by small voice jobs.
+    Requests are served in order, so nobody is overtaken for ever.
     """
 
     def __init__(self, total_mib):
         self.total = total_mib
         self.used = {}
+        self.voice_loaded = True  # unknown after a restart
         self._queue = []
         self._changed = threading.Condition()
 
@@ -91,8 +91,6 @@ class Lanes:
         self.names = active_lanes()
         self.down = {}
         self._next_probe = {}
-        self._recordings = {}
-        self.laptop_recordings = os.environ.get("BROKER_LAPTOP_RECORDINGS", "").lower() == "true"
 
     def ready(self, lane):
         """Ask the worker, so that a job waits for it instead of failing."""
@@ -121,32 +119,23 @@ class Lanes:
                     pass
         return not self.down[lane]
 
-    def _gpu_only(self, row):
-        """A meeting part, while the voice gateway accepts only the GPU worker's."""
-        if self.laptop_recordings:
-            return False
-        if row["id"] not in self._recordings:
-            if len(self._recordings) > 1000:
-                self._recordings.clear()
-            try:
-                payload = json.loads(self.broker.bodies.load(row["id"], row["payload"]))
-                name = payload.get("filename")
-            except (OSError, ValueError, AttributeError):
-                name = None  # the normal path reports a broken body
-            self._recordings[row["id"]] = name == "recording-v2.wav"
-        return self._recordings[row["id"]]
+    def takes(self, lane, row, busy, now):
+        """Short audio belongs to the laptop: the GPU would stop the language model.
 
-    def takes(self, lane, row, busy):
+        The other worker helps when the first is down, or busy while the GPU
+        is doing voice work anyway.
+        """
         twin = TWIN.get(lane)
         if twin is None or twin not in self.names:
             return True
-        if row["profile"] == WHISPER and self._gpu_only(row):
-            return not is_laptop(lane)
-        size = row["input_bytes"] or 0
-        if size > LAPTOP_MAX_BYTES:
-            return not is_laptop(lane)
-        preferred = is_laptop(lane) == (size <= LAPTOP_FIRST_BYTES)
-        return preferred or twin in busy or bool(self.down.get(twin))
+        seconds = row["audio_seconds"] if row["audio_seconds"] is not None else LAPTOP_MAX_SECONDS + 1
+        if is_laptop(lane):
+            return seconds <= LAPTOP_FIRST_SECONDS or (
+                seconds <= LAPTOP_MAX_SECONDS and (twin in busy or bool(self.down.get(twin))))
+        if seconds > LAPTOP_FIRST_SECONDS or self.down.get(twin):
+            return True
+        voice_on_gpu = any(name.startswith("gpu-") for name in busy)
+        return twin in busy and (voice_on_gpu or now - row["queued_at"] > MAX_LAPTOP_WAIT_SECONDS)
 
 
 class VoiceLane(threading.Thread):
@@ -169,4 +158,4 @@ class VoiceLane(threading.Thread):
 
 
 def gpu_memory():
-    return GpuMemory(int(os.environ.get("BROKER_VOICE_GPU_MIB", "3700")))
+    return GpuMemory(int(os.environ.get("BROKER_VOICE_GPU_MIB", "9000")))

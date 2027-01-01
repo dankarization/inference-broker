@@ -6,10 +6,13 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
+import wave
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from broker import lanes, voice, voice_gpu
+from broker.http import serve
 from broker.service import Broker, Dispatcher, content_evidence
 
 GIGAAM, WHISPER = lanes.GIGAAM, lanes.WHISPER
@@ -41,8 +44,9 @@ class LaneTests(unittest.TestCase):
         self.broker.enable_lanes()
         self.broker.lanes.ready = lambda lane: not self.broker.lanes.down.get(lane)
 
-    def submit(self, profile=WHISPER, size=16, name="audio.ogg"):
-        payload = {"audio_base64": base64.b64encode(b"a" * size).decode(), "filename": name}
+    def submit(self, profile=WHISPER, seconds=1):
+        # Unknown audio counts as 2000 bytes a second.
+        payload = {"audio_base64": base64.b64encode(b"a" * 2000 * seconds).decode(), "filename": "audio.ogg"}
         return self.broker.submit(profile, "transcribe", payload, source="local-voice")["id"]
 
     def takes(self, lane):
@@ -50,7 +54,7 @@ class LaneTests(unittest.TestCase):
             row = self.broker._next_voice(lane, None, None)
         return row and row["id"]
 
-    def run_lane(self, lane, **answer):
+    def run_lane(self, lane):
         """Claim on `lane` and stay running until the returned event is set."""
         entered, release = threading.Event(), threading.Event()
 
@@ -73,38 +77,66 @@ class LaneTests(unittest.TestCase):
         short = self.submit()
         self.assertEqual((self.takes("laptop-whisper"), self.takes("gpu-whisper")), (short, None))
         self.broker.cancel(short)
-        long = self.submit(size=1_000_000)
+        long = self.submit(seconds=301)
         self.assertEqual((self.takes("laptop-whisper"), self.takes("gpu-whisper")), (None, long))
 
-    def test_second_worker_helps_when_the_first_is_busy_or_down(self):
+    def test_gpu_takes_short_audio_only_when_it_works_on_voice_anyway(self):
         self.submit()
-        finish = self.run_lane("laptop-whisper")
+        self.run_lane("laptop-whisper")
         second = self.submit()
+        self.assertIsNone(self.takes("gpu-whisper"))
+        self.submit(GIGAAM, seconds=400)
+        finish = self.run_lane("gpu-gigaam")
         self.assertEqual(self.takes("gpu-whisper"), second)
         finish()
         self.assertIsNone(self.takes("gpu-whisper"))
-        self.broker.lanes.down["laptop-whisper"] = True
+        self.broker.clock = lambda: time.time() + lanes.MAX_LAPTOP_WAIT_SECONDS + 1
         self.assertEqual(self.takes("gpu-whisper"), second)
 
-    def test_meeting_parts_use_the_laptop_only_when_allowed(self):
-        part = self.submit(name="recording-v2.wav")
-        self.assertEqual((self.takes("laptop-whisper"), self.takes("gpu-whisper")), (None, part))
-        self.broker.lanes.laptop_recordings = True
-        self.assertEqual(self.takes("laptop-whisper"), part)
+    def test_gpu_takes_short_audio_when_the_laptop_is_down(self):
+        job = self.submit()
+        self.broker.lanes.down["laptop-whisper"] = True
+        self.assertEqual(self.takes("gpu-whisper"), job)
+
+    def test_laptop_helps_with_medium_audio_but_not_with_long(self):
+        self.submit(seconds=301)
+        self.run_lane("gpu-whisper")
+        medium = self.submit(seconds=900)
+        self.assertEqual(self.takes("laptop-whisper"), medium)
+        self.broker.cancel(medium)
+        self.submit(seconds=901)
+        self.assertIsNone(self.takes("laptop-whisper"))
+
+    def ask_language_model(self):
+        return self.broker.submit("openclaw-strata-qwen4", "chat", {
+            "messages": [{"role": "user", "content": "hi"}]}, source="openclaw")["id"]
 
     def test_lanes_run_together_but_each_one_job_at_a_time(self):
         self.submit(), self.submit(), self.submit(GIGAAM)
         self.run_lane("laptop-whisper")
         self.assertFalse(self.broker.dispatch_once(lane="laptop-whisper"))
         self.run_lane("laptop-gigaam")
-        self.run_lane("gpu-whisper")
-        states = self.broker.db.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0]
-        self.assertEqual(states, 3)
-        # The language model lane neither waits for voice jobs nor takes them.
-        text = self.broker.submit("openclaw-strata-qwen4", "chat", {
-            "messages": [{"role": "user", "content": "hi"}]}, source="openclaw")["id"]
+        # The language model does not wait for the laptop.
+        text = self.ask_language_model()
         self.run_lane("llm")
         self.assertEqual(self.broker.status(text)["state"], "running")
+        states = self.broker.db.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0]
+        self.assertEqual(states, 3)
+
+    def test_language_model_waits_while_voice_wants_the_gpu(self):
+        self.ask_language_model()
+        self.submit(seconds=301)
+        self.assertFalse(self.broker.dispatch_once(lane="llm"))
+        finish = self.run_lane("gpu-whisper")
+        self.assertFalse(self.broker.dispatch_once(lane="llm"))
+        finish()
+        self.run_lane("llm")
+
+    def test_dead_voice_worker_does_not_stop_the_language_model(self):
+        self.ask_language_model()
+        self.submit(seconds=301)
+        self.broker.lanes.down["gpu-whisper"] = True
+        self.run_lane("llm")
 
     def test_llm_lane_ignores_voice_jobs(self):
         self.submit()
@@ -141,6 +173,53 @@ class LaneTests(unittest.TestCase):
         with patch.object(voice, "open_worker", return_value=io.BytesIO(b'{"text":"x","model":"other"}')):
             self.assertTrue(self.broker.dispatch_once(lane="laptop-whisper"))
         self.assertEqual(self.broker.status(job)["state"], "failed")
+
+
+class AudioLengthTests(unittest.TestCase):
+    def seconds(self, audio):
+        return voice.audio_seconds({"audio_base64": base64.b64encode(audio).decode()})
+
+    def test_length_comes_from_the_file(self):
+        out = io.BytesIO()
+        with wave.open(out, "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", ""))
+            stream.writeframes(b"\0\0" * 48000)
+        self.assertEqual(self.seconds(out.getvalue()), 3)
+        flac = b"fLaC" + bytes(14) + (16000 << 44 | 15 << 36 | 80000).to_bytes(8, "big") + bytes(50)
+        self.assertEqual(self.seconds(flac), 5)
+        opus = b"OggS" + bytes(24) + b"OpusHead" + bytes(50) + b"OggS\0\4" + (96000).to_bytes(8, "little") + bytes(20)
+        self.assertEqual(self.seconds(opus), 2)
+
+    def test_unknown_or_broken_audio_is_guessed(self):
+        self.assertEqual(self.seconds(b"RIFF" + bytes(1996)), 1)
+        self.assertEqual(self.seconds(bytes(4000)), 2)
+
+
+class BriefAnswerTests(unittest.TestCase):
+    def test_polling_does_not_return_the_audio(self):
+        LaneTests.setUp(self)
+        server = serve(self.broker, "127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def call(path, body=None):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}{path}", data=body and json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return json.loads(response.read())
+        payload = {"audio_base64": "YWJj", "filename": "audio.ogg"}
+        job = call("/v1/jobs?projection=without-payload-v1", {
+            "source": "local-voice", "profile": WHISPER, "kind": "transcribe", "payload": payload,
+            "external_id": "a", "source_item_id": "a"})
+        self.assertNotIn("payload", job)
+        brief = call(f"/v1/jobs/{job['id']}?projection=without-payload-v1")
+        full = call(f"/v1/jobs/{job['id']}")
+        self.assertEqual(full["payload"], payload)
+        self.assertEqual(brief, {k: v for k, v in full.items() if k != "payload"} | {
+            "input_hash": content_evidence(payload)[0]})
 
 
 class WarmModelTests(unittest.TestCase):
@@ -181,7 +260,20 @@ class WarmModelTests(unittest.TestCase):
         self.transcribe(GIGAAM)
         self.assertEqual(self.released, [])
 
+    def test_strata_leaves_before_voice_and_voice_before_the_language_model(self):
+        self.broker.strata = Mock()
+        self.transcribe(WHISPER)
+        self.broker.strata.release.assert_called_once()
+        job = {"lane": "llm", "profile": "openclaw-strata-qwen4"}
+        with patch.object(self.broker, "_run_job", return_value="done"):
+            self.broker._execute(job)
+            self.assertEqual(self.released, [WHISPER])
+            calls = voice_gpu.worker.call_count
+            self.broker._execute(job)
+            self.assertEqual(voice_gpu.worker.call_count, calls)
+
     def test_idle_models_leave_when_the_next_one_does_not_fit(self):
+        self.broker.gpu_memory.total = 3700
         self.transcribe(WHISPER)
         self.transcribe("voice-whisper-gpu-large-v3-v1")
         self.assertEqual(self.released, [WHISPER])

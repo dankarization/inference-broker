@@ -71,7 +71,7 @@ MEMORY_MIB = {
 
 
 def shared(broker):
-    """Voice runs beside the language model, so finished models stay loaded."""
+    """Voice jobs share the card with each other, so finished models stay loaded."""
     return getattr(broker,'gpu_memory',None) is not None
 
 
@@ -201,6 +201,9 @@ class Guard:
         waiting=time.perf_counter()
         with memory.reserve(profile,MEMORY_MIB[profile],deadline):
             self.timings['gpu_wait']=time.perf_counter()-waiting
+            memory.voice_loaded=True
+            if self.broker.strata is not None:
+                with self.span('strata_release'):self.broker.strata.release()
             release_idle(self.broker,only_if_full=True)
             with self._claim(profile,deadline) as claim:yield claim
 
