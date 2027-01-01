@@ -21,6 +21,11 @@ from .openclaw import (HEARTBEAT_SECONDS, MAX_REQUEST_BYTES, MAX_WAIT_SECONDS,
                        OpenClawRequestError, error_frame, heartbeat, normalize_request, terminal_frame)
 
 
+class BrokerHTTPServer(ThreadingHTTPServer):
+    # Python's default backlog of 5 refuses bursts of producers.
+    request_queue_size = 64
+
+
 def openclaw_wait_seconds(profile):
     # Keep the existing queue budget, with five minutes of admission/switch
     # headroom for profiles whose execution budget exceeds the old waiter.
@@ -697,5 +702,5 @@ def serve(broker, host="127.0.0.1", port=8088, policy=None, storage_token=None, 
                     self._json(400, {"error": str(error)})
             else: self._json(404, {"error":"not found"})
         def log_message(self, *_): pass
-    return ThreadingHTTPServer((host, port), Handler)
+    return BrokerHTTPServer((host, port), Handler)
 

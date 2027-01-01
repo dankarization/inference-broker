@@ -35,9 +35,10 @@ from .profiles import EVALUATION_PROFILE_NAMES, OPENCLAW_EXECUTOR_PROFILE_NAMES,
 from . import nightly_eval, syncopia_daily, syncopia_summary
 from .profiles import NIGHTLY_PROFILE_NAMES, VOICE_PROFILE_NAMES
 from . import residency
-from . import voice, llamacpp, llamacpp_chat
+from . import voice, llamacpp, llamacpp_chat, strata
 from .evaluation import normalize_request as normalize_evaluation_request
 from .evaluation import validate_result as validate_evaluation_result
+from .bodies import MARK as BODY_MARK, BodyStore, BodyUnavailable
 from .asr import PROFILE as ASR_PROFILE, validate_payload as validate_asr_payload
 from .openclaw import (normalize_request as normalize_openclaw_request,
                        validate_result as validate_openclaw_result)
@@ -312,6 +313,7 @@ class Broker:
         self.ollama, self.wol, self.clock, self.lease_seconds = ollama, wol, clock, lease_seconds
         self.whisper_executor = whisper_executor
         self.llamacpp_executor = llamacpp_executor
+        self.strata = None
         self._asr_ready_after = 0.0
         self._idle_fence_probe_after = 0.0
         self.asr_release_on_llm_demand = bool(asr_release_on_llm_demand)
@@ -319,6 +321,7 @@ class Broker:
         self.database = str(database)
         self.db = sqlite3.connect(self.database, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.bodies = BodyStore(self.database)
         self.lock = threading.RLock()
         self.completed = threading.Condition(self.lock)
         self._dispatcher = None
@@ -374,6 +377,7 @@ class Broker:
             wal_budget_bytes=int(wal_budget_bytes),
             checkpoint_interval_seconds=float(checkpoint_interval_seconds),
             min_free_space_bytes=int(min_free_space_bytes),
+            bodies=self.bodies,
         )
         self.recover()
         self._restore_model_batches()
@@ -410,6 +414,8 @@ class Broker:
         }
 
     def _init_db(self):
+        # Takes effect only while the file is still empty; lets rotation return space.
+        self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         with self.db:
             self.db.execute("PRAGMA journal_mode=WAL")
             jobs_schema = """CREATE TABLE jobs (
@@ -760,6 +766,8 @@ class Broker:
             raise ValueError("transcription uses its dedicated executor contract")
         if not isinstance(payload, dict):
             raise ValueError("payload must be an object")
+        if BODY_MARK in payload:
+            raise ValueError(f"payload field {BODY_MARK} is reserved")
         payload = deepcopy(payload)
         legacy_payload = deepcopy(payload)
         if profile in syncopia_summary.MODELS:
@@ -1047,7 +1055,7 @@ class Broker:
                 "input_bytes,result_storage_mode,artifact_schema_version,producer_attempt_id,"
                 "ack_required,legacy_result_fallback,nextcloud_priority) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (job_id, profile, kind, source, json.dumps(payload), "queued", now,
+                (job_id, profile, kind, source, self.bodies.store(job_id, payload), "queued", now,
                  now, source_item_id, external_id, storage_fields["input_storage_mode"],
                  storage_fields["input_ref"], storage_fields["input_hash"],
                  storage_fields["input_bytes"], storage_fields["result_storage_mode"],
@@ -1363,7 +1371,10 @@ class Broker:
         if data["profile"] in syncopia_summary.MODELS:
             data["input_hash"] = row["input_hash"]
             data["input_bytes"] = row["input_bytes"]
-        data["payload"] = json.loads(data["payload"])
+        try:
+            data["payload"] = json.loads(self.bodies.load(data["id"], data["payload"]))
+        except BodyUnavailable:
+            data["payload"] = {}
         if data["profile"] == voice.voice_cpu.PROFILE and data["payload"] == {}:
             data.pop("payload")  # terminal cleanup: correlate using the original input_hash
         if data.get("result_json") is not None:
@@ -2541,12 +2552,32 @@ class Broker:
                 if self.executor_fence() and not self.reconcile_executor_fence():
                     if not self.whisper_executor or not self.whisper_executor.release_idle(self):
                         return
-                for model in self.ollama.ps().get("models", []):
-                    self.ollama.unload(model["name"])
-                self._loaded_models_cache = []
+                self._unload_ollama()
+                if self.strata is not None:
+                    self.strata.release()
             except Exception:
                 # Backend outages must not kill the dispatcher; retry next tick.
                 LOGGER.warning("Paused queue GPU unload failed; will retry", exc_info=True)
+
+    def _unload_ollama(self) -> None:
+        for model in self.ollama.ps().get("models", []):
+            self.ollama.unload(model["name"])
+        self._loaded_models_cache = []
+
+    def _run_strata(self, row, profile) -> dict:
+        if self.strata is None:
+            raise RuntimeError("Strata is not configured")
+        self._unload_ollama()
+        # Ollama confirms an unload before the memory is really free.
+        deadline = time.monotonic() + 30
+        while self.ollama.ps().get("models"):
+            if time.monotonic() > deadline:
+                raise RuntimeError("Ollama did not release the GPU")
+            time.sleep(0.25)
+        payload = json.loads(row["payload"])
+        options = {"num_predict": profile.max_output, **payload.get("options", {})}
+        return self.strata.run(row["kind"], {**payload, "model": profile.model, "options": options},
+                               profile.request_timeout_seconds)
 
     def set_executor_fence(self, request_id, job_id):
         with self.lock, self.db:
@@ -2772,7 +2803,8 @@ class Broker:
             if execution_row is None:
                 raise RuntimeError("claimed job disappeared before execution")
         try:
-            self._execute(execution_row)
+            self._execute(dict(execution_row, payload=self.bodies.load(
+                execution_row["id"], execution_row["payload"])))
         except Exception as exc:
             with self.lock, self._claim_transaction():
                 finished = self.clock()
@@ -2804,6 +2836,9 @@ class Broker:
         return True
 
     def _execute(self, row):
+        if (self.strata is not None and row["profile"] != voice.voice_cpu.PROFILE
+                and PROFILES[row["profile"]].executor != strata.EXECUTOR):
+            self.strata.release()  # it fills the whole card
         if row["profile"] == llamacpp_chat.PROFILE:
             if (row["source"] != "openclaw" or row["kind"] != "chat"
                     or self.llamacpp_executor is None
@@ -2858,6 +2893,12 @@ class Broker:
             self._finish_execution(row, result, "voice executor call completed")
             return
         self.wol.wake()
+        if profile.executor == strata.EXECUTOR:
+            result = self._run_strata(row, profile)
+            if row["source"] == "openclaw":
+                validate_openclaw_result(result, profile.model)
+            self._finish_execution(row, result, "Strata call completed")
+            return
         nightly_evidence = None
         if row["profile"] in NIGHTLY_PROFILE_NAMES:
             payload = json.loads(row["payload"])
@@ -2973,6 +3014,8 @@ class Broker:
             self._complete_time_batch(row["id"], finished)
             self._refresh_health_cache_locked()
             self.completed.notify_all()
+        if final == "completed":
+            self.bodies.discard(row["id"])
 
     def wait_for_terminal(
         self, job_id: str, timeout_seconds: float, *, hydrate_pending: bool = True,

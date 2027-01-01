@@ -1,0 +1,146 @@
+import json
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from broker.profiles import PROFILES
+from broker.service import Broker
+from broker.strata import StrataError, StrataHTTP, from_openai, to_openai
+from test_broker import FakeOllama, FakeWol
+
+MODEL = PROFILES["openclaw-strata-qwen4"].model
+PNG, JPEG = "iVBORw0KGgoAAAANSUhEUgAA", "/9j/4AAQSkZJRgABAQAAAQAB"
+
+
+def answer(reason="stop", **message):
+    return {"choices": [{"finish_reason": reason, "message": {"role": "assistant", "content": "hi", **message}}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 3}}
+
+
+class TranslationTests(unittest.TestCase):
+    def test_images_options_thinking_and_schema(self):
+        body = to_openai("generate", {
+            "model": MODEL, "prompt": "what?", "images": [PNG, JPEG], "system": "be brief", "think": True,
+            "format": {"type": "object"}, "options": {"num_predict": 9, "num_ctx": 65536, "temperature": 0}})
+        self.assertEqual(body["messages"][0], {"role": "system", "content": "be brief"})
+        parts = body["messages"][1]["content"]
+        self.assertEqual([part["type"] for part in parts], ["image_url", "image_url", "text"])
+        self.assertTrue(parts[0]["image_url"]["url"].startswith("data:image/png;base64,iVBOR"))
+        self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,/9j/"))
+        self.assertEqual((body["max_tokens"], body["temperature"]), (9, 0))
+        self.assertNotIn("num_ctx", body)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual(body["response_format"]["json_schema"]["schema"], {"type": "object"})
+
+    def test_tool_results_find_their_calls(self):
+        call = lambda name: {"function": {"name": name, "arguments": {"q": "ж"}}}
+        body = to_openai("chat", {"model": MODEL, "options": {"num_predict": 1}, "messages": [
+            {"role": "assistant", "content": "", "tool_calls": [call("a"), call("b"), call("a")]},
+            {"role": "tool", "content": "2", "tool_name": "b"},
+            {"role": "tool", "content": "1", "tool_name": "a"},
+            {"role": "tool", "content": "3"}]})
+        calls, *results = body["messages"]
+        ids = [item["id"] for item in calls["tool_calls"]]
+        self.assertEqual([item["tool_call_id"] for item in results], [ids[1], ids[0], ids[2]])
+        self.assertEqual(json.loads(calls["tool_calls"][0]["function"]["arguments"]), {"q": "ж"})
+        with self.assertRaises(StrataError):
+            to_openai("chat", {"model": MODEL, "options": {"num_predict": 1},
+                               "messages": [{"role": "tool", "content": "?"}]})
+
+    def test_answers_become_ollama_answers(self):
+        chat = from_openai("chat", MODEL, answer("tool_calls", content=None, reasoning_content="hm", tool_calls=[
+            {"id": "x", "type": "function", "function": {"name": "a", "arguments": '{"q":1}'}}]), 2)
+        self.assertEqual(chat["message"], {"role": "assistant", "content": "", "thinking": "hm",
+                                           "tool_calls": [{"function": {"name": "a", "arguments": {"q": 1}}}]})
+        self.assertEqual((chat["done"], chat["done_reason"], chat["eval_count"]), (True, "stop", 3))
+        text = from_openai("generate", MODEL, answer("length"), 2)
+        self.assertEqual((text["response"], text["done_reason"]), ("hi", "length"))
+
+    def test_incomplete_answers_are_rejected(self):
+        for broken in ({}, {"choices": []}, answer(None), answer("error"),
+                       answer(tool_calls=[{"function": {"name": "a", "arguments": "{"}}])):
+            with self.subTest(broken=broken), self.assertRaises(StrataError):
+                from_openai("chat", MODEL, broken, 1)
+
+
+class QueueTests(unittest.TestCase):
+    def setUp(self):
+        test = self
+        self.log, self.loaded, self.status = [], False, 200
+
+        class Server(BaseHTTPRequestHandler):
+            def reply(self, value, status=200):
+                body = json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.reply({"loaded": test.loaded})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.log.append(("strata", self.path, self.headers["Authorization"]))
+                test.loaded = self.path != "/v1/unload"
+                test.body = body
+                self.reply(answer(), test.status)
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.ollama = FakeOllama(self.log, ["gemma4:12b"])
+        self.broker = Broker(Path(temporary.name) / "db", self.ollama, FakeWol(self.log))
+        self.addCleanup(self.broker.db.close)
+        self.broker.strata = StrataHTTP(f"http://127.0.0.1:{server.server_port}", "secret")
+
+    def ask(self):
+        job = self.broker.submit("openclaw-strata-qwen4", "chat", {
+            "model": MODEL, "messages": [{"role": "user", "content": "hello"}]}, source="openclaw")
+        self.assertTrue(self.broker.dispatch_once())
+        return self.broker.status(job["id"])
+
+    def test_ollama_leaves_the_card_before_strata_and_the_other_way_round(self):
+        job = self.ask()
+        self.assertEqual((job["state"], job["result"]["message"]["content"]), ("completed", "hi"))
+        self.assertEqual(self.body["max_tokens"], PROFILES["openclaw-strata-qwen4"].max_output)
+        events = [item for item in self.log if item[0] in {"unload", "strata"}]
+        self.assertEqual(events, [("unload", "gemma4:12b"),
+                                  ("strata", "/v1/chat/completions", "Bearer secret")])
+        self.assertTrue(self.loaded)
+        self.broker.submit("interactive", "generate", {"prompt": "x"})
+        self.assertTrue(self.broker.dispatch_once())
+        self.assertFalse(self.loaded)
+        unload = self.log.index(("strata", "/v1/unload", "Bearer secret"))
+        self.assertLess(unload, next(i for i, item in enumerate(self.log) if item[0] == "run"))
+
+    def test_server_error_fails_the_job(self):
+        self.status = 503
+        job = self.ask()
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("HTTP 503", job["error"])
+
+    def test_an_absent_server_does_not_block_other_work(self):
+        self.broker.strata = StrataHTTP("http://127.0.0.1:9", "secret")
+        job = self.broker.submit("interactive", "generate", {"prompt": "x"})
+        self.assertTrue(self.broker.dispatch_once())
+        self.assertEqual(self.broker.status(job["id"])["state"], "completed")
+        self.assertEqual(self.ask()["state"], "failed")
+
+    def test_pausing_the_queue_frees_the_card(self):
+        self.ask()
+        self.broker.set_queue_paused(True)
+        self.broker.dispatch_once()
+        self.assertFalse(self.loaded)
+
+
+if __name__ == "__main__":
+    unittest.main()

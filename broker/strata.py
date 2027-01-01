@@ -1,0 +1,152 @@
+"""Strata as one more local backend: Ollama-shaped requests in and out.
+
+Strata serves an OpenAI-compatible API and loads its model on demand. It fills
+the whole card, so the broker unloads it before any other GPU work.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import time
+import urllib.error
+import urllib.request
+
+EXECUTOR = "strata"
+SAMPLING = {"temperature", "top_p", "top_k", "min_p", "seed", "stop",
+            "presence_penalty", "frequency_penalty"}
+LOAD_SECONDS = 600
+
+
+class StrataError(RuntimeError):
+    """Strata refused the request or sent something that is not an answer."""
+
+
+def _image(data: str) -> dict:
+    head = base64.b64decode(data[:24])
+    kind = ("png" if head.startswith(b"\x89PNG") else
+            "webp" if head[8:12] == b"WEBP" else "jpeg")
+    return {"type": "image_url", "image_url": {"url": f"data:image/{kind};base64,{data}"}}
+
+
+def _messages(messages: list[dict]) -> list[dict]:
+    result, open_calls, count = [], [], 0
+    for message in messages:
+        role, text = message["role"], message.get("content") or ""
+        item = {"role": role, "content": text}
+        if message.get("images"):
+            item["content"] = [*map(_image, message["images"]), {"type": "text", "text": text}]
+        if message.get("thinking"):
+            item["reasoning_content"] = message["thinking"]
+        if message.get("tool_calls"):
+            open_calls, item["tool_calls"] = [], []
+            for call in message["tool_calls"]:
+                count += 1
+                function = call["function"]
+                call_id = call.get("id") or f"call_{count}"
+                open_calls.append((call_id, function["name"]))
+                item["tool_calls"].append({"id": call_id, "type": "function", "function": {
+                    "name": function["name"],
+                    "arguments": json.dumps(function.get("arguments") or {}, ensure_ascii=False)}})
+        if role == "tool":
+            # Ollama answers calls by id, by name or just in order.
+            wanted = message.get("tool_call_id"), message.get("tool_name")
+            match = next((c for c in open_calls if c[0] == wanted[0]), None) or next(
+                (c for c in open_calls if c[1] == wanted[1]), None) or next(iter(open_calls), None)
+            if match is None:
+                raise StrataError("tool result without a tool call")
+            open_calls.remove(match)
+            item["tool_call_id"] = match[0]
+        result.append(item)
+    return result
+
+
+def to_openai(kind: str, request: dict) -> dict:
+    messages = request.get("messages")
+    if kind == "generate":
+        messages = [{"role": "user", "content": request["prompt"], "images": request.get("images")}]
+        if request.get("system"):
+            messages.insert(0, {"role": "system", "content": request["system"]})
+    options = request.get("options") or {}
+    think = request.get("think") or False
+    body = {"model": request["model"], "messages": _messages(messages), "stream": False,
+            "max_tokens": options["num_predict"],
+            "chat_template_kwargs": {"enable_thinking": bool(think)},
+            **{key: value for key, value in options.items() if key in SAMPLING}}
+    if isinstance(think, str):
+        body["reasoning_effort"] = think
+    if request.get("tools"):
+        body["tools"] = request["tools"]
+    schema = request.get("format")
+    if schema == "json":
+        body["response_format"] = {"type": "json_object"}
+    elif schema:
+        body["response_format"] = {"type": "json_schema",
+                                   "json_schema": {"name": "output", "schema": schema}}
+    return body
+
+
+def from_openai(kind: str, model: str, answer: dict, seconds: float) -> dict:
+    try:
+        choice = answer["choices"][0]
+        message, reason = choice["message"], choice["finish_reason"]
+        text = message.get("content") or ""
+        calls = [{"function": {"name": call["function"]["name"],
+                               "arguments": json.loads(call["function"]["arguments"] or "{}")}}
+                 for call in message.get("tool_calls") or []]
+        usage = answer.get("usage") or {}
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise StrataError("Strata answer is malformed") from exc
+    if reason not in {"stop", "length", "tool_calls"}:
+        raise StrataError("Strata answer is incomplete")
+    result = {"model": model, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "done": True, "done_reason": "length" if reason == "length" else "stop",
+              "prompt_eval_count": usage.get("prompt_tokens"),
+              "eval_count": usage.get("completion_tokens"),
+              "total_duration": int(seconds * 1e9)}
+    thinking = message.get("reasoning_content")
+    if kind == "generate":
+        return {**result, "response": text, **({"thinking": thinking} if thinking else {})}
+    result["message"] = {"role": "assistant", "content": text}
+    if thinking:
+        result["message"]["thinking"] = thinking
+    if calls:
+        result["message"]["tool_calls"] = calls
+    return result
+
+
+class StrataHTTP:
+    def __init__(self, url: str, token: str):
+        self.url, self.token = url.rstrip("/"), token
+
+    def _call(self, path: str, body: dict | None = None, timeout: float = 10) -> dict:
+        request = urllib.request.Request(
+            self.url + path, None if body is None else json.dumps(body).encode(),
+            {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                value = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise StrataError(f"Strata answered HTTP {exc.code} to {path}") from None
+        if not isinstance(value, dict):
+            raise StrataError("Strata answer is malformed")
+        return value
+
+    def loaded(self) -> bool:
+        return self._call("/health").get("loaded") is not False
+
+    def release(self) -> None:
+        """Give the card back. An unreachable server holds no memory we could free."""
+        try:
+            if not self.loaded():
+                return
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            return
+        self._call("/v1/unload", {}, timeout=60)
+        if self.loaded():
+            raise StrataError("Strata did not release the GPU")
+
+    def run(self, kind: str, request: dict, timeout: float) -> dict:
+        started = time.monotonic()
+        answer = self._call("/v1/chat/completions", to_openai(kind, request), timeout)
+        return from_openai(kind, request["model"], answer, time.monotonic() - started)

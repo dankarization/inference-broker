@@ -137,7 +137,7 @@ class RetentionTests(unittest.TestCase):
             "persisted_at": "2026-09-22T00:00:01Z",
         })
 
-    def test_old_policy_is_compatible_and_retention_defaults_off(self):
+    def test_old_policy_is_compatible_and_retention_defaults_on(self):
         sources = normalize_source_policy({
             "sources": {
                 name: {"enabled": True, "weight": 1}
@@ -147,7 +147,7 @@ class RetentionTests(unittest.TestCase):
                 )
             },
         })
-        self.assertTrue(all(not value["retention_enabled"] for value in sources.values()))
+        self.assertTrue(all(value["retention_enabled"] for value in sources.values()))
         self.assertTrue(all(value["inline_budget_bytes"] > 0 for value in sources.values()))
         with self.assertRaises(SourcePolicyError):
             normalize_source_policy({

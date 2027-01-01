@@ -153,8 +153,8 @@ function renderDashboard(data) {
       selectCell(item.source, 'weight', s.weight, Array.from({length: 10}, (_, i) => [i + 1, String(i + 1)]), 'Weight for '),
       ...['queued', 'running', 'lease', 'retry', 'delayed', 'failed', 'cancelled', 'completed'].map(key => cell(states[key])),
       cell(item.completed_last_hour), cell(item.completed_last_24_hours),
-      toggleCell(item.source, 'admission', s.admission_allowed, 'Admission for ', data.maintenance, 'allowed', 'admission_allowed'),
-      toggleCell(item.source, 'enabled', s.enabled, 'Dispatch enabled for '),
+      toggleCell(item.source, 'admission', s.admission_allowed, 'Accept new for ', data.maintenance, 'allowed', 'admission_allowed'),
+      toggleCell(item.source, 'enabled', s.enabled, 'Start queued for '),
       bulkCell(item.source, states)]);
   }), 15);
   fillBody('active-body', data.active_jobs.map(item => row([

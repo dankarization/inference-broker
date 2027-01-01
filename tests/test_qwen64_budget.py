@@ -88,13 +88,13 @@ class Qwen64Tests(Worker004Tests):
         request=self.gpu.requests[-1][1]
         self.assertEqual(request['keep_alive'],'30s')
         projected=self.broker.nextcloud_projection(self.broker.status(job['id']))
-        self.assertEqual(projected['request_contract']['keep_alive'],30)
+        self.assertEqual(projected['execution_keep_alive']['actual_seconds'],30)
         self.assertEqual(projected['execution_evidence']['after']['context_length'],65536)
         self.assertEqual(C['keep_alive'],300)  # normal/default contract unchanged
         # Receipts must remain true after a future runtime policy change.
         with patch.object(residency,'VOICE_DEMAND_KEEP_ALIVE_SECONDS',10):
             projected=self.broker.nextcloud_projection(self.broker.status(job['id']))
-        self.assertEqual(projected['request_contract']['keep_alive'],30)
+        self.assertEqual(projected['execution_keep_alive']['actual_seconds'],30)
 
     def test_qwen64_identity_or_clamped_runtime_fails_closed(self):
         for mode in ('digest','quantization','context'):

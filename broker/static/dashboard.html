@@ -48,13 +48,13 @@
 <th data-sort-key="completed"><button type="button" class="sort-btn">Completed<span class="sort-mark" aria-hidden="true">↕</span></button></th>
 <th data-sort-key="completed_1h"><button type="button" class="sort-btn">Completed 1h<span class="sort-mark" aria-hidden="true">↕</span></button></th>
 <th data-sort-key="completed_24h"><button type="button" class="sort-btn">Completed 24h<span class="sort-mark" aria-hidden="true">↕</span></button></th>
-<th data-sort-key="admission"><button type="button" class="sort-btn">Admission<span class="sort-mark" aria-hidden="true">↕</span></button></th>
-<th data-sort-key="dispatch"><button type="button" class="sort-btn">Dispatch<span class="sort-mark" aria-hidden="true">↕</span></button></th>
+<th data-sort-key="admission"><button type="button" class="sort-btn">Accept new<span class="sort-mark" aria-hidden="true">↕</span></button></th>
+<th data-sort-key="dispatch"><button type="button" class="sort-btn">Start queued<span class="sort-mark" aria-hidden="true">↕</span></button></th>
 <th data-sort-key="bulk"><button type="button" class="sort-btn">Bulk<span class="sort-mark" aria-hidden="true">↕</span></button></th>
 </tr></thead>
 <tbody id="sources-body"></tbody>
 </table></div>
-<p class="note">Dispatch pause preserves queued jobs and lets a running job finish. Admission block rejects new jobs and does not change the queue. Delayed jobs are waiting for a source min-interval.</p>
+<p class="note">When Start queued is off, queued jobs are preserved and a running job can finish. When Accept new is off, new jobs are rejected without changing the queue. Delayed jobs are waiting for a source min-interval.</p>
 
 <h2>Active jobs</h2>
 <div class="table-scroll"><table id="active-table">

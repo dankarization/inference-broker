@@ -4,7 +4,7 @@ After=ollama-inference-broker.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/.local/share/ollama-inference-broker
+WorkingDirectory=%h/.local/share/ollama-inference-broker/current
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=BROKER_DB=%h/.local/state/ollama-inference-broker/broker.sqlite3
 Environment=BROKER_HEALTH_URL=http://127.0.0.1:8088/healthz

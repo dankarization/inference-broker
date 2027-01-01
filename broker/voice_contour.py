@@ -26,6 +26,8 @@ SAFE_WORKER_CODES = frozenset({
     'invalid_transcript', 'prompt_echo', 'worker_busy', 'worker_stopping',
     'worker_failure', 'body_size_rejected', 'request_id_required',
     'unsupported_language', 'language_override_unsupported',
+    'recording_pcm_required', 'recording_part_bound',
+    'recording_decode_sample_mismatch', 'recording_native_bounds',
 })
 
 class BackendRejected(RuntimeError):

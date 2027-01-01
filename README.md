@@ -101,22 +101,21 @@ This is a synthetic policy, not a production configuration.
 
 ### systemd templates
 
-The units in `systemd/` require a checkout at
-`~/.local/share/ollama-inference-broker` and private configuration outside it.
-Installing unit files alone fails with systemd `CHDIR`.
+Releases live in `~/.local/share/ollama-inference-broker/releases/<commit>` and
+`current` points at the running one. Settings stay outside, in
+`~/.config/ollama-inference-broker/`. Prepare the host once:
 
 ```sh
-mkdir -p "$HOME/.local/share" "$HOME/.config/ollama-inference-broker" "$HOME/.config/systemd/user"
-git clone https://github.com/dankarization/inference-broker.git "$HOME/.local/share/ollama-inference-broker"
-cd "$HOME/.local/share/ollama-inference-broker"
-cp config/local.example.json "$HOME/.config/ollama-inference-broker/local.json"
-# Edit the executor URL and MAC, then keep all local configuration private.
-chmod 600 "$HOME/.config/ollama-inference-broker/local.json"
-touch "$HOME/.config/ollama-inference-broker/broker.env"
-chmod 600 "$HOME/.config/ollama-inference-broker/broker.env"
-cp systemd/ollama-inference-broker*.service systemd/ollama-inference-broker-report.timer "$HOME/.config/systemd/user/"
-systemctl --user daemon-reload
+mkdir -p "$HOME/.config/ollama-inference-broker" "$HOME/.config/systemd/user" "$HOME/.local/share/ollama-inference-broker/releases"
+# local.json: executor URL and MAC, see config/local.example.json. broker.env: everything else.
+install -m 600 config/local.example.json "$HOME/.config/ollama-inference-broker/local.json"
+install -m 600 /dev/null "$HOME/.config/ollama-inference-broker/broker.env"
 ```
+
+Then, from a clean checkout, `scripts/deploy.sh SSH_HOST` ships the committed
+HEAD, switches `current`, restarts the unit and checks `/healthz`. If the new
+release does not become healthy, the previous one is started again. Three
+releases are kept.
 
 The broker template leaves dispatch disabled. Both broker and reporter read
 `~/.config/ollama-inference-broker/local.json`; `BROKER_LOCAL_CONFIG` overrides
@@ -132,8 +131,29 @@ The report unit reads `broker.env` before `report.env` and shares the broker's
 
 A lossless dispatcher drain uses `systemctl --user reload ollama-inference-broker.service`,
 which signals only MainPID. Do not use `systemctl --user kill -s SIGUSR1`:
-it can signal an active inference child too. Deployment, restart, migrations
-and live control changes are separate operator actions, not effects of a Git update.
+it can signal an active inference child too. A Git update alone changes nothing
+on the host.
+
+### Disk use
+
+Request bodies over 64 KiB (audio, images) are compressed files next to the
+database, in `<db>.bodies/`; the row keeps a hash. A finished job drops its file
+at once. By default bodies of failed jobs are kept for 7 days and job metadata
+for 90 days; see [storage](docs/PRODUCER_STORAGE.md). An old, oversized database
+is rewritten with the broker stopped:
+
+```sh
+python3 -m broker.compact OLD.sqlite3 NEW.sqlite3
+```
+
+The old file is only read. Point `BROKER_DB` at the new one.
+
+### Strata
+
+`BROKER_STRATA_URL` and `BROKER_STRATA_TOKEN_FILE` connect a
+[Strata](https://github.com/Niko1221/Strata) server as one more backend for the
+`/openclaw` route: text, images, tools and JSON output. The broker unloads Ollama
+before a Strata job and Strata before any other GPU job.
 
 ### API and optional contracts
 
