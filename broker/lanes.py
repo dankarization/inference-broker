@@ -119,6 +119,11 @@ class Lanes:
                     pass
         return not self.down[lane]
 
+    def lost(self, lane):
+        """The worker went away during a job; ask it again in a while."""
+        self.down[lane] = True
+        self._next_probe[lane] = time.monotonic() + PROBE_SECONDS
+
     def takes(self, lane, row, busy, now):
         """Short audio belongs to the laptop: the GPU would stop the language model.
 
@@ -128,6 +133,8 @@ class Lanes:
         twin = TWIN.get(lane)
         if twin is None or twin not in self.names:
             return True
+        if row["attempt_count"]:  # the first worker failed
+            return not is_laptop(lane) or bool(self.down.get(twin))
         seconds = row["audio_seconds"] if row["audio_seconds"] is not None else LAPTOP_MAX_SECONDS + 1
         if is_laptop(lane):
             return seconds <= LAPTOP_FIRST_SECONDS or (

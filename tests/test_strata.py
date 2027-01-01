@@ -1,6 +1,7 @@
 import json
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -67,6 +68,34 @@ class TranslationTests(unittest.TestCase):
                        answer(tool_calls=[{"function": {"name": "a", "arguments": "{"}}])):
             with self.subTest(broken=broken), self.assertRaises(StrataError):
                 from_openai("chat", MODEL, broken, 1)
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_voice_jobs_starting_together_ask_strata_once(self):
+        server, state, errors = StrataHTTP("http://strata", "token"), {"loaded": True, "calls": 0}, []
+
+        def call(path, body=None, timeout=10):
+            if path == "/health":
+                return {"loaded": state["loaded"]}
+            state["calls"] += 1
+            if state["calls"] > 1:
+                raise StrataError("busy")
+            time.sleep(0.1)
+            state["loaded"] = False
+            return {}
+
+        def release():
+            try:
+                server.release()
+            except StrataError as error:
+                errors.append(error)
+        server._call = call
+        threads = [threading.Thread(target=release) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((errors, state["calls"]), ([], 1))
 
 
 class QueueTests(unittest.TestCase):

@@ -1,4 +1,5 @@
 import base64
+import http.client
 import io
 import json
 import os
@@ -107,6 +108,24 @@ class LaneTests(unittest.TestCase):
         self.submit(seconds=901)
         self.assertIsNone(self.takes("laptop-whisper"))
 
+    def test_gpu_repeats_a_job_when_the_laptop_goes_away(self):
+        job = self.submit()
+        with patch.object(self.broker, "_execute", side_effect=http.client.RemoteDisconnected()):
+            self.assertTrue(self.broker.dispatch_once(lane="laptop-whisper"))
+        self.assertEqual(self.broker.status(job)["state"], "queued")
+        self.broker.lanes.down["laptop-whisper"] = False
+        self.assertIsNone(self.takes("laptop-whisper"))
+        self.assertEqual(self.takes("gpu-whisper"), job)
+        with patch.object(self.broker, "_execute", side_effect=ConnectionResetError()):
+            self.broker.dispatch_once(lane="gpu-whisper")
+        self.assertEqual(self.broker.status(job)["state"], "failed")
+
+    def test_laptop_refusal_is_final(self):
+        job = self.submit()
+        with patch.object(self.broker, "_execute", side_effect=voice.voice_contour.BackendRejected("x")):
+            self.broker.dispatch_once(lane="laptop-whisper")
+        self.assertEqual(self.broker.status(job)["state"], "failed")
+
     def ask_language_model(self):
         return self.broker.submit("openclaw-strata-qwen4", "chat", {
             "messages": [{"role": "user", "content": "hi"}]}, source="openclaw")["id"]
@@ -131,6 +150,17 @@ class LaneTests(unittest.TestCase):
         self.assertFalse(self.broker.dispatch_once(lane="llm"))
         finish()
         self.run_lane("llm")
+
+    def test_voice_for_the_gpu_stays_queued_while_the_language_model_runs(self):
+        self.ask_language_model()
+        finish = self.run_lane("llm")
+        job = self.submit(seconds=301)
+        self.assertFalse(self.broker.dispatch_once(lane="gpu-whisper"))
+        self.assertEqual(self.broker.status(job)["state"], "queued")
+        finish()
+        self.ask_language_model()
+        self.assertFalse(self.broker.dispatch_once(lane="llm"))
+        self.run_lane("gpu-whisper")
 
     def test_dead_voice_worker_does_not_stop_the_language_model(self):
         self.ask_language_model()

@@ -3,8 +3,9 @@ from __future__ import annotations
 from copy import deepcopy
 from contextlib import contextmanager
 from dataclasses import replace
-import math
 import hashlib
+import http.client
+import math
 import json
 import logging
 import os
@@ -2458,6 +2459,29 @@ class Broker:
                 return row
         return None
 
+    def _hand_to_gpu(self, job_id, lane, attempt_no, error):
+        """The laptop worker went away during a job: the GPU worker repeats it."""
+        from .lanes import is_laptop
+        if (lane is None or not is_laptop(lane) or attempt_no > 1
+                or not isinstance(error, (OSError, http.client.HTTPException))):
+            return False
+        self.lanes.lost(lane)
+        reason = voice.safe_error_summary(error)
+        with self.lock, self._claim_transaction():
+            now = self.clock()
+            source = self.db.execute("SELECT source FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+            if not self.db.execute(
+                    "UPDATE jobs SET state='queued',started=NULL,lease_until=NULL,"
+                    "requeue_count=requeue_count+1 WHERE id=? AND state='running'", (job_id,)).rowcount:
+                return False
+            self.db.execute(
+                "UPDATE job_attempts SET finished=?,outcome='failed',error=? WHERE job_id=? AND attempt_no=?",
+                (now, reason, job_id, attempt_no))
+            self._audit("job.requeued", job_id=job_id, source=source, attempt_no=attempt_no,
+                        from_state="running", to_state="queued", reason=reason, occurred=now)
+            self._refresh_health_cache_locked()
+        return True
+
     def _voice_wants_gpu(self, allowed_sources, policy):
         """Voice work for the card goes before the next language model job."""
         from .lanes import VOICE_LANES
@@ -2661,6 +2685,8 @@ class Broker:
                 return False
             if self._running(lane):
                 return False
+            if lane is not None and lane.startswith("gpu-") and self._running("llm"):
+                return False  # waiting in the queue costs the job no time
             if lane in (None, "llm"):
                 row = self._next(allowed_sources, policy, lane)
             else:
@@ -2733,6 +2759,8 @@ class Broker:
             self._execute(dict(execution_row, payload=self.bodies.load(
                 execution_row["id"], execution_row["payload"])))
         except Exception as exc:
+            if self._hand_to_gpu(row["id"], lane, attempt_no, exc):
+                return True
             with self.lock, self._claim_transaction():
                 finished = self.clock()
                 error_summary = (voice.safe_error_summary(exc) if execution_row["kind"] == "transcribe"

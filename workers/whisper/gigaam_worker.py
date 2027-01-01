@@ -443,7 +443,8 @@ def previous_process_exited(pid: int) -> bool:
 
 class WorkerServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = False
+    # On Windows this would let two workers share the port; elsewhere a restart needs it.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(self, address: tuple[str, int], config: Config, *, engine=None, model_id=MODEL_ID, track_requests=False):
         super().__init__(address, RequestHandler)

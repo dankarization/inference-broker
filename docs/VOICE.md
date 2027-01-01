@@ -86,6 +86,7 @@ GigaAM and Whisper medium may also run on the broker's machine, see
 - The GPU takes short audio when the laptop does not answer, when the job has
   waited 3 minutes, or when the GPU works on voice anyway.
 - The laptop takes audio up to 15 minutes while the GPU worker is busy or down.
+- A job that lost the laptop worker halfway is repeated on the GPU.
 
 The video card is used in turns. A voice job for the GPU waits for the language
 model job that is running; then Strata is unloaded and all GPU voice workers may
