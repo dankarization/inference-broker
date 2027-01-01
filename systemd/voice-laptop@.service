@@ -1,0 +1,18 @@
+[Unit]
+Description=Laptop speech recognition (%i)
+After=default.target
+
+[Service]
+WorkingDirectory=%h/.local/share/ollama-inference-broker/current/workers/whisper
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/.local/share/voice-laptop/venv/bin/python laptop_worker.py --env %h/.config/voice-laptop/%i.env %i
+Restart=on-failure
+RestartSec=5
+# The broker and the other services of this machine come first.
+Nice=10
+MemoryMax=3G
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -15,6 +15,23 @@ that process, so a released worker holds no video memory. A new model is admitte
 when the driver reports enough free memory for its weights; set
 `WHISPER_MIN_FREE_MIB` only to override that estimate.
 
+## Laptop workers
+
+`whisper/laptop_worker.py` offers the same HTTP service without an NVIDIA card:
+GigaAM on the processor (ONNX) and Whisper medium on built-in AMD graphics
+(whisper.cpp with Vulkan). On a Ryzen 5 4500U one minute of speech takes about
+4 seconds with GigaAM and 15 seconds with Whisper.
+
+`systemd/voice-laptop@.service` runs them as `voice-laptop@gigaam` and
+`voice-laptop@whisper`. It expects a Python environment with faster-whisper and
+onnxruntime in `~/.local/share/voice-laptop/venv` and the settings in
+`~/.config/voice-laptop/gigaam.env` and `whisper.env`: `AUTH_TOKEN`, `PORT`,
+`MODEL_CACHE_DIR`, `TEMP_DIR`, and for Whisper also `WHISPER_SERVER` (the
+whisper.cpp server), `WHISPER_GLOSSARY` and `WHISPER_PROMPT_FILE`. The GigaAM
+directory holds the three ONNX files and `vocab.json`, the list of token texts.
+
+## Settings
+
 Settings come from an env file passed with `--env`. Keep it out of Git: it holds
 `AUTH_TOKEN`. `CUDA_DLL_DIR` may point at CUDA libraries from another install.
 

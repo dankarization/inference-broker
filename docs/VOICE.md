@@ -17,11 +17,10 @@ language models. Send to `POST /v1/jobs` and poll `GET /v1/jobs/{id}`:
 | `voice-native-cpu-v1` | CPU recognition with timestamps | `BROKER_CPU_VOICE_ENABLED=1`, `BROKER_CPU_STT_URL`, `BROKER_CPU_STT_TOKEN_FILE`, `BROKER_RELEASE_REVISION` |
 | `voice-contour-v1` | Tries CPU, then the GPU, then the cloud | the above and `BROKER_CLOUD_STT_*` |
 
-Audio is up to 8 MiB after decoding; `voice-contour-v1` and
-`voice-diarization-v1` take up to 32 MiB. The file name is 1–128 ASCII letters,
+Audio is up to 256 MiB after decoding, two hours of PCM (`voice-native-cpu-v1`: 8 MiB). The file name is 1–128 ASCII letters,
 digits, `.`, `_` or `-`. Clients cannot choose worker addresses or models. The
 completed `result` has `text` and, when the worker gives them, segments; the broker
-never invents timestamps. Answers over 2 MiB are an error.
+never invents timestamps. Answers over 32 MiB are an error.
 
 A profile without its URL and token fails; it never falls back to another one. A
 worker must report the model the profile expects. GPU workers are described in
@@ -40,7 +39,8 @@ database until [retention](PRODUCER_STORAGE.md) removes them.
 {"filename":"audio.ogg","audio_base64":"…","source_duration_seconds":2911.4,"windows_model":"large","language":"auto","response_format":"segments-v1","local_only":true}
 ```
 
-- CPU takes recordings up to 600 seconds.
+- The laptop worker goes first for recordings up to 600 seconds with `medium` or
+  `gigaam`. Then the CPU service takes recordings up to 600 seconds.
 - `windows_model` picks the GPU model, `medium` by default.
 - An explicit `language` goes only to a worker that reports support for it.
   GigaAM takes `auto` and Russian.
@@ -70,15 +70,36 @@ are an error. The CPU service has its own queue, so a failed broker job does not
 prove that it stopped: check the request `broker-voice-<job id>` there before
 retrying.
 
+## Workers side by side
+
+With `BROKER_PARALLEL_VOICE=true` every voice worker has its own lane and takes one
+job at a time, while the language model runs as before. Without it the broker runs
+one job at a time in total.
+
+GigaAM and Whisper medium may also run on the broker's machine, see
+[workers/README.md](../workers/README.md). Set `BROKER_LAPTOP_GIGAAM_URL`,
+`BROKER_LAPTOP_WHISPER_URL` and the matching `_TOKEN`:
+
+- Short audio (up to 1 MB in the request) goes to the laptop, longer audio to the GPU.
+- If the preferred worker is busy or does not answer, the other one takes the job.
+- Audio over 32 MB in the request waits for the GPU.
+- Meeting parts (`recording-v2.wav`) use the laptop only with
+  `BROKER_LAPTOP_RECORDINGS=true`. Its timing is per phrase, not per word.
+
+Voice jobs share the video memory that Strata leaves free (`--vram-reserve-mib`);
+`BROKER_VOICE_GPU_MIB`, 3700 by default, is how much they may use together. A voice
+model stays loaded after its job and leaves when another one needs the room, when
+an Ollama model needs the card, or after the worker's idle time.
+
 ## Sharing the GPU
 
-Only one job runs at a time. Before a GPU voice job the broker waits until Ollama
-has unloaded its model by itself, or unloads Strata, and checks that the worker is
-idle. Then it stores a fence in the database and uploads the audio. The fence is
-removed when the worker confirms that this request has released the GPU.
+Before a GPU voice job the broker waits until Ollama has unloaded its model by
+itself and checks that the worker is idle. Then it stores a fence for this worker
+in the database and uploads the audio. The fence is removed when the worker
+confirms that this request is finished.
 
 If the confirmation does not come, the fence stays, also after a restart, and no
-GPU job starts until the worker answers. Losing the connection is not a proof that
+job of this worker and no Ollama job starts until it answers. Losing the connection is not a proof that
 the GPU is free. A worker must report `request_owned_release: true`, otherwise
 nothing is uploaded.
 

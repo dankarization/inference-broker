@@ -61,13 +61,55 @@ def status(profile):
     return result
 
 
+# Video memory one job may take, MiB: what the worker asks for before loading.
+MEMORY_MIB = {
+    'voice-gigaam-v1': 900,
+    'voice-whisper-gpu-v1': 1500,
+    'voice-whisper-gpu-large-v3-v1': 2760,
+    'voice-diarization-v1': 2760,
+}
+
+
+def shared(broker):
+    """Voice runs beside the language model, so finished models stay loaded."""
+    return getattr(broker,'gpu_memory',None) is not None
+
+
+def finished(observed, request_id):
+    return observed['active_jobs']==0 and observed.get('last_request_id')==request_id
+
+
+def release_idle(broker, only_if_full=False):
+    """Unload idle voice models: all of them, or until running jobs fit."""
+    memory=broker.gpu_memory
+    idle=[]
+    for profile in MEMORY_MIB:
+        if profile in memory.used:continue
+        try:
+            observed=status(profile)
+            if observed['model_loaded'] and observed['active_jobs']==0 and observed.get('last_request_id'):
+                idle.append((profile,observed['last_request_id']))
+        except Exception:continue  # no answer: the worker checks free memory itself
+    free=memory.total-sum(memory.used.values())-sum(MEMORY_MIB[p] for p,_ in idle)
+    for profile,last in idle:
+        if only_if_full and free>=0:break
+        try:worker(profile,'/v1/release',request_id=last,release=True)
+        except Exception as error:
+            LOGGER.warning('voice model release failed (%s)',type(error).__name__)
+            continue
+        free+=MEMORY_MIB[profile]
+
+
 def reconcile(broker, fence):
     parsed=parse_fence(fence)
     if not parsed:return False
     profile, request_id=parsed
     try:
         observed=status(profile)
-        if observed['active_jobs']!=0 or observed.get('last_request_id')!=request_id:return False
+        if not finished(observed,request_id):return False
+        if shared(broker):
+            broker.clear_executor_fence(fence['request_id'])
+            return True
         if (observed['model_loaded'] or observed.get('gpu_release_confirmed') is not True
                 or observed.get('last_request_gpu_released') is not True):
             # Worker must check X-Request-Id under its own admission lock.
@@ -79,7 +121,7 @@ def reconcile(broker, fence):
                 and observed.get('gpu_release_confirmed') is True
                 and observed.get('last_request_gpu_released') is True):
             broker.clear_executor_fence(fence['request_id'])
-            return broker.executor_fence() is None
+            return True
     except Exception:
         # Unknown transport/release is still owned; never turn it into a new
         # inference, completion claim or an unfenced LLM allocation.
@@ -107,7 +149,7 @@ def queued(broker, row):
                 'execution_seconds':round(time.perf_counter()-started,6),
                 'stages_seconds':{k:round(v,6) for k,v in guard.timings.items()},
                 'worker_calls':guard.worker_calls,
-                'fence_pending':broker.executor_fence() is not None,
+                'fence_pending':any(f['job_id']==row['id'] for f in broker.executor_fences()),
             },sort_keys=True))
         except Exception:
             pass
@@ -118,6 +160,7 @@ class Claim:
     def __init__(self,request_id,deadline):
         self.request_id,self.deadline=request_id,deadline
         self.upload_started=False
+        self.previous_id=None
     def remaining(self):
         value=self.deadline-time.monotonic()
         if value<=0:raise TimeoutError('queued voice GPU execution deadline')
@@ -151,18 +194,34 @@ class Guard:
     @contextmanager
     def claim(self,profile,timeout):
         deadline=time.monotonic()+timeout
+        if not shared(self.broker):
+            with self._claim(profile,deadline) as claim:yield claim
+            return
+        memory=self.broker.gpu_memory
+        waiting=time.perf_counter()
+        with memory.reserve(profile,MEMORY_MIB[profile],deadline):
+            self.timings['gpu_wait']=time.perf_counter()-waiting
+            release_idle(self.broker,only_if_full=True)
+            with self._claim(profile,deadline) as claim:yield claim
+
+    @contextmanager
+    def _claim(self,profile,deadline):
         with self.span('ollama_residency_wait'):
             self.wait_for_ollama(deadline)
         with self.span('worker_preflight'):
             observed=status(profile)
-            if (observed['active_jobs']!=0 or observed['model_loaded']
-                    or observed.get('gpu_release_confirmed') is not True
-                    or self.broker.executor_fence() is not None):
+            together=shared(self.broker)
+            fence=self.broker.executor_fence(profile) if together else self.broker.executor_fence()
+            warm=together and observed['model_loaded'] and observed.get('last_request_id')
+            if (observed['active_jobs']!=0 or (observed['model_loaded'] and not warm)
+                    or (not warm and observed.get('gpu_release_confirmed') is not True)
+                    or fence is not None):
                 raise RuntimeError('voice GPU not unambiguously idle')
         request_id=str(uuid.uuid4())
         encoded=PREFIX+profile+'|'+request_id
         self.broker.set_executor_fence(encoded,self.job_id)
         claim=Claim(request_id,deadline)
+        if warm:claim.previous_id=observed['last_request_id']
         # The fence precedes upload and survives timeout/process restart.
         try:
             claim.remaining()

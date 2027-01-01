@@ -16,7 +16,7 @@ def inference_policy(broker, profile):
         sources = (broker.source_policy.enabled_sources()
                    if broker.source_policy is not None else None)
         values = list(gpu_profiles)
-        query = ("SELECT 1 FROM jobs WHERE state='queued' AND profile IN (" +
+        query = ("SELECT 1 FROM jobs WHERE state IN ('queued','running') AND profile IN (" +
                  ",".join("?" for _ in values) + ")")
         if sources is not None:
             if not sources:

@@ -148,6 +148,8 @@ def main() -> None:
             # FIFO mode: env allowlist is required and immutable
             # until a restart (previous behaviour).
             allowed_sources = dispatch_sources(os.environ.get("BROKER_DISPATCH_SOURCES"))
+        if dispatch_enabled(os.environ.get("BROKER_PARALLEL_VOICE", "false")):
+            broker.enable_lanes()
         dispatcher = Dispatcher(
             broker,
             allowed_sources=allowed_sources,
