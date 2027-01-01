@@ -132,15 +132,7 @@ def main() -> None:
             "BROKER_MIN_FREE_SPACE_BYTES",
         ),
         source_policy=policy,
-        asr_release_on_llm_demand=dispatch_enabled(os.environ.get('BROKER_ASR_RELEASE_ON_LLM_DEMAND','false')),
     )
-    if os.environ.get("BROKER_LLAMACPP_URL") or os.environ.get("BROKER_LLAMACPP_TOKEN_FILE"):
-        from .llamacpp import LlamaCppHTTP
-        token = storage_token(os.environ.get("BROKER_LLAMACPP_TOKEN_FILE"))
-        if not token or not os.environ.get("BROKER_LLAMACPP_URL"):
-            raise ValueError("llama.cpp requires both URL and token file")
-        broker.llamacpp_executor = LlamaCppHTTP(os.environ["BROKER_LLAMACPP_URL"], token,
-            chat_enabled=dispatch_enabled(os.environ.get("BROKER_LLAMACPP_CHAT_ENABLED", "false")))
     if os.environ.get("BROKER_STRATA_URL"):
         from .strata import StrataHTTP, take_nextcloud
         token = storage_token(os.environ.get("BROKER_STRATA_TOKEN_FILE"), "BROKER_STRATA_TOKEN_FILE")
@@ -149,17 +141,6 @@ def main() -> None:
         broker.strata = StrataHTTP(os.environ["BROKER_STRATA_URL"], token)
         if dispatch_enabled(os.environ.get("BROKER_STRATA_NEXTCLOUD", "false")):
             take_nextcloud()
-    asr_api = None
-    if os.environ.get("BROKER_ASR_SPOOL"):
-        from .asr import ASRAPI, Spool, WhisperExecutor, WhisperHTTP
-        api_token = storage_token(os.environ.get("BROKER_ASR_TOKEN_FILE"))
-        worker_token = storage_token(os.environ.get("BROKER_WHISPER_TOKEN_FILE"))
-        if not api_token or not worker_token:
-            raise ValueError("ASR and worker token files are required")
-        executor = WhisperExecutor(Spool(os.environ["BROKER_ASR_SPOOL"]),
-                                   WhisperHTTP(os.environ["BROKER_WHISPER_URL"], worker_token))
-        broker.whisper_executor = executor
-        asr_api = ASRAPI(broker, executor, api_token)
     dispatcher = None
     if dispatch_enabled(os.environ.get("BROKER_DISPATCH_ENABLED")):
         allowed_sources = None
@@ -181,7 +162,6 @@ def main() -> None:
         int(os.environ.get("BROKER_PORT", "8088")),
         policy=policy,
         storage_token=configured_storage_token,
-        asr_api=asr_api,
     ).serve_forever()
 
 

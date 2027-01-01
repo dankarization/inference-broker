@@ -11,8 +11,9 @@ from broker.profiles import PROFILES
 from broker.service import (Broker, MODEL_BATCH_MAX_JOBS, MODEL_BATCH_MAX_SECONDS,
                             MODEL_BATCH_MAX_WAIT_SECONDS, SourcePolicy)
 from test_batch_scheduler import FakeOllama, FakeWol, MutableClock
+from support import OCR, TEXT, chat
 
-MODELS = ("glm-ocr:latest", "gemma4:12b", "qwen3-vl:30b")
+MODELS = ("glm-ocr:latest", "qwen3-vl:2b-instruct-q4_K_M", "qwen3-vl:30b")
 SOURCE = "video-summary-frames"
 
 
@@ -43,12 +44,10 @@ class SourceModelBatchTests(unittest.TestCase):
         p.write_text(json.dumps({"sources": sources}))
         return SourcePolicy(p)
 
-    def submit(self, model, source=SOURCE, profile="interactive"):
-        # General profiles permit validated actual-model overrides. Default
-        # requested num_ctx/output remain within the supplied profile budget.
-        job = self.b.submit(profile, "generate",
-                            {"model": model, "prompt": "synthetic fixture"},
-                            source=source)
+    def submit(self, model, source=SOURCE, profile=TEXT):
+        # The context fits every model used here.
+        job = self.b.submit(profile, "chat", chat("synthetic fixture"), source=source, model=model,
+                            options={"num_ctx": 8192, "num_predict": 1024})
         self.clock.advance(.01)
         return job["id"]
 
@@ -121,7 +120,7 @@ class SourceModelBatchTests(unittest.TestCase):
     def test_profiles_with_same_actual_model_share_one_turn_and_fifo(self):
         expected = []
         for i in range(12):
-            profile = "interactive" if i % 2 else "cron"
+            profile = TEXT if i % 2 else OCR
             expected.append(self.submit(MODELS[0], profile=profile))
             self.submit(MODELS[1], profile=profile)
         actual = self.assert_forecast_matches()
@@ -135,7 +134,7 @@ class SourceModelBatchTests(unittest.TestCase):
         for source in (SOURCE, "peer"):
             for model in MODELS:
                 ids[source, model] = [self.submit(model, source,
-                    profile="cron" if i % 2 else "interactive") for i in range(20)]
+                    profile=OCR if i % 2 else TEXT) for i in range(20)]
         actual = self.assert_forecast_matches(20) + self.step(100)
         models = [d["selected_model"] for _, d in actual]
         self.assertEqual(self.runs(models)[0], [MODELS[0], 20])
@@ -509,13 +508,13 @@ class SourceModelBatchTests(unittest.TestCase):
         self.assertEqual(self.runs(models), [[m, 10] for m in MODELS] * 2)
 
     def test_legacy_null_model_profile_defaults_merge_with_explicit_target(self):
-        default = PROFILES["interactive"].model
+        default = PROFILES[TEXT].model
         ids = [self.submit(default) for _ in range(5)]
         self.enqueue(5, (MODELS[0],))
         with self.b.db:
             for j in ids[::2]:
                 self.b.db.execute("UPDATE jobs SET payload=? WHERE id=?",
-                                  ('{"prompt":"fixture"}', j))
+                                  (json.dumps(chat("fixture")), j))
         rows = self.b._candidates(frozenset({SOURCE}), limit_per_source=20, source_priority=True)
         lanes = self.b._source_heads(rows)
         self.assertEqual(set(lanes), {(SOURCE, MODELS[0]), (SOURCE, default)})
@@ -523,7 +522,7 @@ class SourceModelBatchTests(unittest.TestCase):
 
     def test_forecast_reads_one_head_per_raw_lane_then_only_selected_successors(self):
         for _ in range(30):
-            for profile in ("interactive", "cron"):
+            for profile in (TEXT, OCR):
                 for model in MODELS[:2]:
                     self.submit(model, profile=profile)
         initial, successors = [], []

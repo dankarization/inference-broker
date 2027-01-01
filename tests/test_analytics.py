@@ -11,6 +11,7 @@ from urllib.request import urlopen
 
 from broker.http import serve
 from broker.service import Broker, SourcePolicy
+from support import ANSWER, OCR, TEXT, chat
 
 
 class FakeOllama:
@@ -30,7 +31,7 @@ class FakeOllama:
         if self.fail_once:
             self.fail_once = False
             raise RuntimeError("synthetic inference failure")
-        return {"done": True}
+        return dict(ANSWER)
 
 
 class FakeWol:
@@ -76,7 +77,7 @@ class AnalyticsTests(unittest.TestCase):
             switch_reason TEXT)""")
         db.execute(
             "INSERT INTO jobs(id,profile,kind,priority,payload,state,created) "
-            "VALUES('legacy-job','interactive','generate',1,'{\"prompt\":\"x\"}',"
+            "VALUES('legacy-job','openclaw-glm-ocr','chat',1,'{\"prompt\":\"x\"}',"
             "'queued',10)"
         )
         db.execute("CREATE INDEX legacy_jobs_state ON jobs(state)")
@@ -93,10 +94,10 @@ class AnalyticsTests(unittest.TestCase):
         self.assertNotIn("priority", {
             row[1] for row in broker.db.execute("PRAGMA table_info(jobs)")
         })
-        admitted = broker.submit("interactive", "generate", {"prompt": "new"})
-        cron = broker.submit("cron", "generate", {"prompt": "new"})
+        admitted = broker.submit(TEXT, "chat", chat("new"))
+        job = broker.submit(OCR, "chat", chat("new"))
         self.assertNotIn("priority", admitted)
-        self.assertNotIn("priority", cron)
+        self.assertNotIn("priority", job)
         self.assertIn("legacy_jobs_state", {
             row[1] for row in broker.db.execute("PRAGMA index_list(jobs)")
         })
@@ -125,7 +126,7 @@ class AnalyticsTests(unittest.TestCase):
             switch_reason TEXT)""")
         db.execute(
             "INSERT INTO jobs(id,profile,kind,priority,payload,state,created) "
-            "VALUES('legacy-job','interactive','generate',1,'{}','queued',10)"
+            "VALUES('legacy-job','openclaw-glm-ocr','chat',1,'{}','queued',10)"
         )
         # This valid SQLite identifier is invalid when interpolated bare into
         # PRAGMA/DROP INDEX, reproducing the legacy migration edge case.
@@ -143,11 +144,11 @@ class AnalyticsTests(unittest.TestCase):
     def test_retry_rejoins_global_fifo_at_its_latest_enqueue_time(self):
         clock = MutableClock(10)
         broker = self.make(clock=clock, fail_once=True)
-        retried = broker.submit("interactive", "generate", {"prompt": "old"})["id"]
+        retried = broker.submit(TEXT, "chat", chat("old"))["id"]
         broker.dispatch_once()
         self.assertEqual(broker.status(retried)["state"], "failed")
         clock.value = 20
-        newer = broker.submit("interactive", "generate", {"prompt": "new"})["id"]
+        newer = broker.submit(TEXT, "chat", chat("new"))["id"]
         clock.value = 30
         broker.retry(retried)
         self.assertEqual([row["id"] for row in broker._candidates()], [newer, retried])
@@ -163,7 +164,7 @@ class AnalyticsTests(unittest.TestCase):
         self.addCleanup(logger.removeHandler, handler)
 
         job = broker.submit(
-            "batch-video", "generate", {"prompt": "private-payload-marker"},
+            TEXT, "chat", chat("private-payload-marker"),
             source="analytics-source",
             source_item_id="item-42", external_id="external-7",
         )
@@ -205,11 +206,11 @@ class AnalyticsTests(unittest.TestCase):
     def test_retry_uses_latest_enqueue_time_for_fifo(self):
         clock = MutableClock(100)
         broker = self.make(clock=clock)
-        retried = broker.submit("interactive", "generate", {"prompt": "old"})["id"]
+        retried = broker.submit(TEXT, "chat", chat("old"))["id"]
         with broker.db:
             broker.db.execute("UPDATE jobs SET state='failed' WHERE id=?", (retried,))
         clock.value = 150
-        waiting = broker.submit("interactive", "generate", {"prompt": "new"})["id"]
+        waiting = broker.submit(TEXT, "chat", chat("new"))["id"]
         clock.value = 200
         broker.retry(retried)
         self.assertTrue(broker.dispatch_once())
@@ -222,7 +223,7 @@ class AnalyticsTests(unittest.TestCase):
         self.addCleanup(lambda: Path(path).unlink(missing_ok=True))
         clock = MutableClock(100)
         broker = self.make(path=path, clock=clock)
-        job_id = broker.submit("interactive", "generate", {"prompt": "x"})["id"]
+        job_id = broker.submit(TEXT, "chat", chat("x"))["id"]
         with broker.db:
             broker.db.execute(
                 "UPDATE jobs SET state='running',started=100,lease_until=105,"
@@ -231,7 +232,7 @@ class AnalyticsTests(unittest.TestCase):
             broker.db.execute(
                 "INSERT INTO job_attempts(job_id,attempt_no,source,queued_at,"
                 "selected_at,started,lease_until,scheduler_mode,selection_reason) "
-                "VALUES(?,1,'interactive',100,100,100,105,'fifo','test')",
+                "VALUES(?,1,'alpha',100,100,100,105,'fifo','test')",
                 (job_id,),
             )
         broker.db.close()
@@ -253,7 +254,7 @@ class AnalyticsTests(unittest.TestCase):
     def test_lease_renewal_updates_attempt_and_audit(self):
         clock = MutableClock(100)
         broker = self.make(clock=clock)
-        job_id = broker.submit("interactive", "generate", {"prompt": "x"})["id"]
+        job_id = broker.submit(TEXT, "chat", chat("x"))["id"]
         with broker.db:
             broker.db.execute(
                 "UPDATE jobs SET state='running',attempt_count=1,lease_until=120 WHERE id=?",
@@ -262,7 +263,7 @@ class AnalyticsTests(unittest.TestCase):
             broker.db.execute(
                 "INSERT INTO job_attempts(job_id,attempt_no,source,queued_at,"
                 "selected_at,started,lease_until,scheduler_mode,selection_reason) "
-                "VALUES(?,1,'interactive',100,100,100,120,'fifo','test')",
+                "VALUES(?,1,'alpha',100,100,100,120,'fifo','test')",
                 (job_id,),
             )
         clock.value = 110
@@ -273,7 +274,7 @@ class AnalyticsTests(unittest.TestCase):
     def test_cancel_is_audited_and_correlation_lookup_has_no_payload(self):
         broker = self.make()
         job = broker.submit(
-            "batch-video", "generate", {"prompt": "private-value"},
+            TEXT, "chat", chat("private-value"),
             source="lookup-source",
             source_item_id="item-a", external_id="external-a",
         )
@@ -295,22 +296,10 @@ class AnalyticsTests(unittest.TestCase):
             "shutterstock-video": {"enabled": True, "weight": 3},
         })
         for index in range(20):
-            broker.submit(
-                "olya-vision-gemma",
-                "generate",
-                {
-                    "prompt": f"o-{index}",
-                    "images": ["aGVsbG8="],
-                    "format": {"type": "object"},
-                },
-                source="olya-vision",
-                external_id=f"o-{index}",
-            )
-            broker.submit(
-                "olya-decision-qwen38", "generate",
-                {"prompt": f"d-{index}", "format": {"type": "object"}},
-                source="olya-decision", external_id=f"d-{index}",
-            )
+            broker.submit(OCR, "chat", chat(f"o-{index}"), source="olya-vision",
+                          external_id=f"o-{index}")
+            broker.submit(OCR, "chat", chat(f"d-{index}"), source="olya-decision",
+                          external_id=f"d-{index}")
             broker.submit("shutterstock-video", "generate", {"prompt": f"v-{index}"})
         for _ in range(17):
             self.assertTrue(broker.dispatch_once(policy=policy))
@@ -334,34 +323,34 @@ class AnalyticsTests(unittest.TestCase):
     def test_hot_weight_reload_remains_visible_without_resetting_history(self):
         broker = self.make()
         policy = self.policy({
-            "olya": {"enabled": True, "weight": 8},
+            OCR: {"enabled": True, "weight": 8},
             "shutterstock-video": {"enabled": True, "weight": 3},
         })
-        broker.submit("olya", "generate", {"prompt": "one"})
+        broker.submit(OCR, "chat", chat("one"))
         broker.submit("shutterstock-video", "generate", {"prompt": "one"})
         broker.dispatch_once(policy=policy)
         replacement = str(policy.path) + ".tmp"
         with open(replacement, "w") as handle:
             json.dump({"version": 1, "sources": {
-                "olya": {"enabled": True, "weight": 3},
+                OCR: {"enabled": True, "weight": 3},
                 "shutterstock-video": {"enabled": True, "weight": 8},
             }}, handle)
         os.replace(replacement, policy.path)
         broker.dispatch_once(policy=policy)
         snapshot = broker.analytics(policy, windows=(3_600,))
-        self.assertEqual(snapshot["scheduler"]["active_policy"]["sources"]["olya"]["weight"], 3.0)
+        self.assertEqual(snapshot["scheduler"]["active_policy"]["sources"][OCR]["weight"], 3.0)
         self.assertEqual(snapshot["scheduler"]["windows"]["3600"]["selections"], 2)
 
     def test_hot_policy_disable_ignores_stale_accumulator_source(self):
         clock = MutableClock(100)
         broker = self.make(clock=clock)
         policy = self.policy({
-            "interactive": {"enabled": True, "weight": 1},
+            TEXT: {"enabled": True, "weight": 1},
             "shutterstock-video": {"enabled": True, "weight": 1},
         })
-        first = broker.submit("interactive", "generate", {"prompt": "one"})["id"]
+        first = broker.submit(TEXT, "chat", chat("one"))["id"]
         clock.value = 101
-        second = broker.submit("interactive", "generate", {"prompt": "two"})["id"]
+        second = broker.submit(TEXT, "chat", chat("two"))["id"]
         clock.value = 102
         broker.submit("shutterstock-video", "generate", {"prompt": "video"})
         self.assertTrue(broker.dispatch_once(policy.enabled_sources(), policy))
@@ -372,7 +361,7 @@ class AnalyticsTests(unittest.TestCase):
         replacement = str(policy.path) + ".tmp"
         with open(replacement, "w") as handle:
             json.dump({"version": 1, "sources": {
-                "interactive": {"enabled": True, "weight": 1},
+                TEXT: {"enabled": True, "weight": 1},
                 "shutterstock-video": {"enabled": False, "weight": 1},
             }}, handle)
         os.replace(replacement, policy.path)
@@ -381,21 +370,21 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual(broker.status(second)["state"], "completed")
 
     def test_semantically_invalid_hot_policy_keeps_last_known_good(self):
-        policy = self.policy({"olya": {"enabled": True, "weight": 8}})
-        self.assertEqual(policy.enabled_sources(), frozenset({"olya"}))
+        policy = self.policy({OCR: {"enabled": True, "weight": 8}})
+        self.assertEqual(policy.enabled_sources(), frozenset({OCR}))
         replacement = str(policy.path) + ".tmp"
         with open(replacement, "w") as handle:
             json.dump({"version": 1, "sources": {
-                "olya": {"enabled": True, "weight": 0},
+                OCR: {"enabled": True, "weight": 0},
             }}, handle)
         os.replace(replacement, policy.path)
-        self.assertEqual(policy.enabled_sources(), frozenset({"olya"}))
-        self.assertEqual(policy.weight("olya"), 8.0)
+        self.assertEqual(policy.enabled_sources(), frozenset({OCR}))
+        self.assertEqual(policy.weight(OCR), 8.0)
 
     def test_read_only_analytics_history_and_attempts_http_api(self):
         broker = self.make()
         job_id = broker.submit(
-            "batch-video", "generate", {"prompt": "not-in-audit"},
+            TEXT, "chat", chat("not-in-audit"),
             source="api-source", source_item_id="source-1",
         )["id"]
         broker.dispatch_once()

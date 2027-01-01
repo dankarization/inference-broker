@@ -10,6 +10,7 @@ from unittest.mock import patch
 from broker.policy import SourcePolicyError, normalize_source_policy
 from broker.service import Broker, SourcePolicy
 from broker.storage import StorageContractError, content_evidence
+from support import VIDEO, video
 
 
 class Clock:
@@ -78,14 +79,14 @@ class RetentionTests(unittest.TestCase):
         }
         self.policy_path.write_text(json.dumps({
             "version": 1,
-            "sources": {"producer": source},
+            "sources": {VIDEO: source},
         }), encoding="utf-8")
 
     def _admit(self, external_id="one", payload=None):
-        payload = payload or {"prompt": external_id}
+        payload = payload or video(external_id)
         digest, size = content_evidence(payload)
         return self.broker.submit(
-            "interactive", "generate", payload, source="producer",
+            VIDEO, "generate", payload, source=VIDEO,
             source_item_id=external_id, external_id=external_id,
             producer_storage={
                 "producer_attempt_id": f"attempt-{external_id}",
@@ -106,7 +107,7 @@ class RetentionTests(unittest.TestCase):
         status = self.broker.compact_status(job["id"])
         return self.broker.acknowledge_input(job["id"], {
             "job_id": job["id"],
-            "producer": "producer",
+            "producer": VIDEO,
             "producer_attempt_id": status["producer_attempt_id"],
             "storage_ref": status["input_ref"],
             "input_hash": status["input_hash"],
@@ -118,7 +119,7 @@ class RetentionTests(unittest.TestCase):
         status = self.broker.compact_status(job["id"])
         return self.broker.acknowledge_result(job["id"], {
             "job_id": job["id"],
-            "producer": "producer",
+            "producer": VIDEO,
             "producer_attempt_id": status["producer_attempt_id"],
             "storage_ref": f"cas://results/{job['id']}",
             "result_hash": status["result_hash"],
@@ -141,11 +142,11 @@ class RetentionTests(unittest.TestCase):
         self.assertTrue(all(value["inline_budget_bytes"] > 0 for value in sources.values()))
         with self.assertRaises(SourcePolicyError):
             normalize_source_policy({
-                "sources": {"producer": {"inline_budget_bytes": 0}},
+                "sources": {VIDEO: {"inline_budget_bytes": 0}},
             })
         temporary = normalize_source_policy({
-            "sources": {"producer": {"retention_enabled": True}},
-        })["producer"]
+            "sources": {VIDEO: {"retention_enabled": True}},
+        })[VIDEO]
         self.assertTrue(temporary["retention_enabled"])
         self.assertFalse(temporary["producer_storage_enabled"])
         self.assertEqual(
@@ -156,10 +157,10 @@ class RetentionTests(unittest.TestCase):
     def test_acked_bodies_compact_then_metadata_and_receipt_expire(self):
         job = self._admit()
         self._ack_input(job)
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         receipt = self._ack_result(job)
         cycle = self.broker.storage.maybe_maintain(force=True)
-        self.assertEqual(cycle["sources"]["producer"]["compacted"], 1)
+        self.assertEqual(cycle["sources"][VIDEO]["compacted"], 1)
         status = self.broker.status(job["id"])
         self.assertEqual(status["payload"], {})
         self.assertNotIn("result", status)
@@ -174,7 +175,7 @@ class RetentionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recover the durable producer artifact"):
             self._admit()
         with self.assertRaisesRegex(ValueError, "idempotency conflict"):
-            self._admit(payload={"prompt": "different"})
+            self._admit(payload=video("different"))
         self.clock.value = 121
         self.broker.storage.maybe_maintain(force=True)
         self.assertIsNone(self.broker.receipt(job["id"])["receipt"])
@@ -189,7 +190,7 @@ class RetentionTests(unittest.TestCase):
         )
         job = self._admit("long-receipt")
         self._ack_input(job)
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         receipt = self._ack_result(job)
         self.broker.storage.maybe_maintain(force=True)
         persisted_until = self.broker.db.execute(
@@ -220,7 +221,7 @@ class RetentionTests(unittest.TestCase):
     def test_unacked_terminal_is_reported_and_never_blindly_compacted(self):
         job = self._admit("unacked")
         self._ack_input(job)
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         self.clock.value = 106
         self.broker.storage.maybe_maintain(force=True)
         self.assertEqual(self.broker.status(job["id"])["payload"], {})
@@ -236,12 +237,12 @@ class RetentionTests(unittest.TestCase):
             legacy_result_fallback=True,
         )
         queued = self.broker.submit(
-            "interactive", "generate", {"prompt": "queued"}, source="producer",
+            VIDEO, "generate", video("queued"), source=VIDEO,
         )
         completed = self.broker.submit(
-            "interactive", "generate", {"prompt": "completed"}, source="producer",
+            VIDEO, "generate", video("completed"), source=VIDEO,
         )
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         # FIFO completed the first row; identify it from durable state.
         completed_id = self.broker.db.execute(
             "SELECT id FROM jobs WHERE state='completed'"
@@ -253,11 +254,11 @@ class RetentionTests(unittest.TestCase):
         self.assertIn("result", self.broker.status(completed_id))
         self.assertIn(
             self.broker.status(queued_id)["payload"],
-            ({"prompt": "queued"}, {"prompt": "completed"}),
+            (video("queued"), video("completed")),
         )
         self.clock.value = 106
         cycle = self.broker.storage.maybe_maintain(force=True)
-        self.assertEqual(cycle["sources"]["producer"]["broker_results_expired"], 1)
+        self.assertEqual(cycle["sources"][VIDEO]["broker_results_expired"], 1)
         self.assertNotIn("result", self.broker.status(completed_id))
         self.assertNotEqual(self.broker.status(queued_id)["payload"], {})
 
@@ -271,9 +272,9 @@ class RetentionTests(unittest.TestCase):
         }
         self._write_policy(**temporary)
         job = self.broker.submit(
-            "interactive", "generate", {"prompt": "retain-me"}, source="producer",
+            VIDEO, "generate", video("retain-me"), source=VIDEO,
         )
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         self.clock.value = 106
         observed = self.policy.snapshot()
 
@@ -314,28 +315,27 @@ class RetentionTests(unittest.TestCase):
             ack_required=False,
             compaction_enabled=False,
             legacy_result_fallback=True,
-            inline_budget_bytes=8 * 1024 * 1024,
+            inline_budget_bytes=1024 * 1024,
         )
         for index in range(20):
             self.broker.submit(
-                "interactive", "generate",
-                {"prompt": f"{index}:" + "x" * 100_000},
-                source="producer",
+                VIDEO, "generate", video(f"{index}:" + "x" * 19_000),
+                source=VIDEO,
             )
-            self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+            self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         usage = self.broker.db.execute(
-            "SELECT inline_bytes FROM storage_source_usage WHERE source='producer'"
+            "SELECT inline_bytes FROM storage_source_usage WHERE source='shutterstock-video'"
         ).fetchone()[0]
         # Only the completed results remain during their forensic TTL; the
         # equally large input payloads were discarded at completion.
-        self.assertLess(usage, 2_100_000)
+        self.assertLess(usage, 450_000)
         self.clock.value = 106
         cycle = self.broker.storage.maybe_maintain(force=True)
         self.assertEqual(
-            cycle["sources"]["producer"]["broker_results_expired"], 20,
+            cycle["sources"][VIDEO]["broker_results_expired"], 20,
         )
         usage = self.broker.db.execute(
-            "SELECT inline_bytes FROM storage_source_usage WHERE source='producer'"
+            "SELECT inline_bytes FROM storage_source_usage WHERE source='shutterstock-video'"
         ).fetchone()[0]
         self.assertEqual(usage, 2 * 20)
 
@@ -348,11 +348,11 @@ class RetentionTests(unittest.TestCase):
                 (self.clock(), job["id"]),
             )
             self.broker.storage.record_terminal_retention(
-                job["id"], "producer", "failed", self.clock(),
+                job["id"], VIDEO, "failed", self.clock(),
             )
         self.clock.value = 106
         cycle = self.broker.storage.maybe_maintain(force=True)
-        self.assertEqual(cycle["sources"]["producer"]["retry_expired"], 1)
+        self.assertEqual(cycle["sources"][VIDEO]["retry_expired"], 1)
         self.assertEqual(self.broker.status(job["id"])["payload"], {})
         with self.assertRaisesRegex(ValueError, "retry retention has expired"):
             self.broker.retry(job["id"])
@@ -392,10 +392,10 @@ class RetentionTests(unittest.TestCase):
             legacy_result_fallback=True,
         )
         first = self.broker.submit(
-            "interactive", "generate", {"prompt": "legacy-reuse"},
-            source="producer", external_id="legacy-reuse",
+            VIDEO, "generate", video("legacy-reuse"),
+            source=VIDEO, external_id="legacy-reuse",
         )
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         self.clock.value = 106
         self.broker.storage.maybe_maintain(force=True)
         self.clock.value = 111
@@ -404,22 +404,22 @@ class RetentionTests(unittest.TestCase):
             self.broker.status(first["id"])["retention_state"], "tombstone",
         )
         second = self.broker.submit(
-            "interactive", "generate", {"prompt": "legacy-reuse"},
-            source="producer", external_id="legacy-reuse",
+            VIDEO, "generate", video("legacy-reuse"),
+            source=VIDEO, external_id="legacy-reuse",
         )
         self.assertNotEqual(second["id"], first["id"])
 
     def test_oversized_expired_retry_body_does_not_pin_scan(self):
         jobs = []
         for external_id, size in (("old-oversized", 2048), ("later-small", 16)):
-            job = self._admit(external_id, payload={"prompt": "x" * size})
+            job = self._admit(external_id, payload=video("x" * size))
             with self.broker.db:
                 self.broker.db.execute(
                     "UPDATE jobs SET state='failed',finished=100 WHERE id=?",
                     (job["id"],),
                 )
                 self.broker.storage.record_terminal_retention(
-                    job["id"], "producer", "failed", 100,
+                    job["id"], VIDEO, "failed", 100,
                 )
             jobs.append(job)
         self.clock.value = 106
@@ -429,7 +429,7 @@ class RetentionTests(unittest.TestCase):
             self.broker.db,
         ):
             result = self.broker.storage._compact_expired_retryable_locked(
-                "producer", now=106, limit=1, max_bytes=512,
+                VIDEO, now=106, limit=1, max_bytes=512,
             )
         self.assertEqual(result["retry_expired"], 1)
         self.assertEqual(
@@ -442,9 +442,9 @@ class RetentionTests(unittest.TestCase):
 
     def test_inline_budget_ignores_active_payload_but_blocks_terminal_bodies(self):
         self._write_policy(inline_budget_bytes=1)
-        queued = self._admit("queued", payload={"prompt": "x" * 10_000})
+        queued = self._admit("queued", payload=video("x" * 10_000))
         self.assertEqual(queued["state"], "queued")
-        second = self._admit("second-queued", payload={"prompt": "y" * 10_000})
+        second = self._admit("second-queued", payload=video("y" * 10_000))
         self.assertEqual(second["state"], "queued")
         self._write_policy(inline_budget_bytes=1024 * 1024)
         self.broker.cancel(queued["id"])
@@ -452,7 +452,7 @@ class RetentionTests(unittest.TestCase):
         self.clock.value = 106
         self.broker.storage.maybe_maintain(force=True)
         terminal = self._admit("terminal")
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         self.assertEqual(self.broker.status(terminal["id"])["state"], "completed")
         self._write_policy(inline_budget_bytes=1)
         with self.assertRaisesRegex(StorageContractError, "budget is exhausted"):
@@ -460,7 +460,7 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(
             self.broker.db.execute(
                 "SELECT terminal_inline_bytes FROM storage_source_usage "
-                "WHERE source='producer'"
+                "WHERE source='shutterstock-video'"
             ).fetchone()[0],
             len("{}") + len(json.dumps({"done": True, "output": "terminal"})),
         )

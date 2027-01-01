@@ -1,5 +1,6 @@
 """Queue-only forecast: SQLite snapshots, transactional accounting and privacy."""
 from copy import deepcopy
+from dataclasses import replace
 import json
 import sqlite3
 import threading
@@ -8,7 +9,9 @@ from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 from broker.http import serve
+from broker.profiles import PROFILES
 import test_source_model_batches as fixtures
+
 
 MODELS = fixtures.MODELS
 
@@ -73,22 +76,6 @@ class QueueForecastTests(unittest.TestCase):
         _, fresh = self.projected(public=True)
         self.assertEqual([r["job_id"] for r in fresh], [private])
 
-    def test_dispatch_and_forecast_ignore_injected_legacy_gate(self):
-        self.prepare()
-        class ForbiddenGate:
-            def hold(self, *_):
-                raise AssertionError("external gate must never be consulted")
-            def candidates(self, *_):
-                raise AssertionError("external filtering must never be consulted")
-        self.b.nextcloud_priority = ForbiddenGate()
-        jobs = [self.nc(), self.nc(MODELS[1])]
-        self.submit(MODELS[2], "peer")
-        data, rows = self.projected()
-        self.assertEqual(data["next_selections"], rows)
-        self.assertEqual([r["weight"] for r in rows if r["source"] == "nextcloud"], [7, 7])
-        self.assertEqual([job for job, _ in self.step(len(rows))], [r["job_id"] for r in rows])
-        self.assertTrue(all(self.b.status(job)["state"] == "completed" for job in jobs))
-
     def test_fifo_forecast_does_not_promote_new_upload(self):
         self.prepare()
         historical = self.nc()
@@ -97,25 +84,6 @@ class QueueForecastTests(unittest.TestCase):
         self.assertEqual([r["job_id"] for r in forecast["next_selections"]], [historical, newer])
         self.assertTrue(self.b.dispatch_once())
         self.assertEqual(self.b.status(historical)["state"], "completed")
-
-    def test_legacy_constructor_uses_local_policy_without_calling_external_adapter(self):
-        from broker.service import Broker
-        policy = self.policy({"nextcloud": {"weight": 7},
-                              "peer": {"weight": 1, "enabled": False}})
-        class ForbiddenGate:
-            def hold(self, *_):
-                raise AssertionError("external gate must not be consulted")
-        other = Broker(self.path, self.ollama, fixtures.FakeWol(self.calls),
-                       clock=self.clock, source_policy=policy, nextcloud_priority=ForbiddenGate())
-        self.addCleanup(other.db.close)
-        historical = self.nc()
-        upload = self.nc(priority="new_upload")
-        peer = self.submit(MODELS[0], "peer")
-        data = other.forecast()
-        self.assertEqual([r["job_id"] for r in data["next_selections"]], [upload, historical])
-        self.assertTrue(other.dispatch_once())
-        self.assertEqual(other.status(upload)["state"], "completed")
-        self.assertEqual(other.status(peer)["state"], "queued")
 
     def test_normal_constructor_uses_source_policy_by_default(self):
         from broker.service import Broker
@@ -157,13 +125,16 @@ class QueueForecastTests(unittest.TestCase):
             self.assertFalse(self.b.dispatch_once(frozenset({"peer"}), self.p))
         self.assertEqual(self.b.status(peer)["state"], "queued")
 
-    def test_private_canary_claim_cannot_change_public_cooldown_forecast(self):
-        self.p = self.policy({"shutterstock-canary": {"weight": 7}})
-        payload = {"prompt": "synthetic", "images": ["aGVsbG8="],
-                   "format": {"type": "object"}}
-        private = self.b.submit("shutterstock-canary", "generate", payload)["id"]
+    def test_private_claim_cannot_change_public_cooldown_forecast(self):
+        self.p = self.policy({"shutterstock-video": {"weight": 7}})
+        slow = replace(PROFILES["shutterstock-video"], min_interval_seconds=60)
+        patched = patch.dict(PROFILES, {"shutterstock-video": slow})
+        patched.start()
+        self.addCleanup(patched.stop)
+        payload = {"prompt": "synthetic"}
+        private = self.b.submit("shutterstock-video", "generate", payload)["id"]
         self.clock.advance(.01)
-        public = self.b.submit("shutterstock-canary", "generate", payload)["id"]
+        public = self.b.submit("shutterstock-video", "generate", payload)["id"]
         with self.b.db:
             self.b.db.execute("UPDATE jobs SET producer_attempt_id='private' WHERE id=?", (private,))
         before = self.b.forecast(self.p, include_producer_storage=False)

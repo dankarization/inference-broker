@@ -64,7 +64,7 @@ def seed(db: sqlite3.Connection, now: float) -> None:
         db.executemany(
             "INSERT INTO jobs(id,profile,kind,source,payload,state,created,started,lease_until,"
             "finished,attempt_count,retry_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            [(job_id, "interactive", "generate", source, PAYLOAD, state, created, started,
+            [(job_id, "openclaw-glm-ocr", "generate", source, PAYLOAD, state, created, started,
               lease, finished, attempts, retries)
              for job_id, source, state, created, started, lease, finished, attempts, retries in rows],
         )

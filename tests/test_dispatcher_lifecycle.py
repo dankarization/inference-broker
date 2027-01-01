@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 
 from broker.http import serve
 from broker.service import Broker, Dispatcher, SourcePolicy, LOGGER
+from support import ANSWER, TEXT, chat
 
 
 class DispatcherLifecycleTests(unittest.TestCase):
@@ -26,7 +27,7 @@ class DispatcherLifecycleTests(unittest.TestCase):
         self.backend = Mock()
         self.backend.ps.return_value = {"models": []}
         self.backend.is_ready.return_value = True
-        self.backend.run.return_value = {"done": True}
+        self.backend.run.return_value = dict(ANSWER)
         self.wol = Mock()
         self.now = 100.0
         self.broker = self.make_broker()
@@ -41,7 +42,7 @@ class DispatcherLifecycleTests(unittest.TestCase):
         return broker
 
     def submit(self, prompt="private test input"):
-        return self.broker.submit("interactive", "generate", {"prompt": prompt},
+        return self.broker.submit(TEXT, "chat", chat(prompt),
                                   source="alpha")
 
     def request(self, path, body=None):

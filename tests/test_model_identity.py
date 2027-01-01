@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from broker.profiles import PROFILES
 from broker.service import Broker
+from support import OCR, TEXT
 
 
 class Ollama:
@@ -29,11 +30,11 @@ class ModelIdentityTests(unittest.TestCase):
 
     def test_multiple_profiles_sources_and_terminal_states(self):
         for i, (profile, source, model, state, observed) in enumerate([
-            ('interactive', 'video-summary-frames', 'deepseek-ocr:latest', 'completed', 'deepseek-ocr:latest'),
-            ('interactive', 'other', 'glm-ocr:latest', 'failed', None),
-            ('eval-gemma4-12b', 'third', 'hf.co/example/arbitrary:tag', 'cancelled', None),
-            ('interactive', 'other', 'requested:tag', 'completed', 'canonical:tag'),
-            ('eval-gemma4-12b', 'legacy', None, 'completed', None),
+            (TEXT, 'video-summary-frames', 'deepseek-ocr:latest', 'completed', 'deepseek-ocr:latest'),
+            (TEXT, 'other', 'glm-ocr:latest', 'failed', None),
+            (OCR, 'third', 'hf.co/example/arbitrary:tag', 'cancelled', None),
+            (TEXT, 'other', 'requested:tag', 'completed', 'canonical:tag'),
+            (OCR, 'legacy', None, 'completed', None),
         ]):
             self.insert(str(i), profile, source, model, state, observed)
             row = next(r for r in self.b.terminal_history()['items'] if r['id'] == str(i))
@@ -48,7 +49,7 @@ class ModelIdentityTests(unittest.TestCase):
                          {r['id']: r['model'] for r in self.b.terminal_history()['items']})
 
     def test_forecast_active_and_history_lifecycle(self):
-        self.insert('one', 'interactive', 'generic', 'arbitrary:new', 'queued')
+        self.insert('one', TEXT, 'generic', 'arbitrary:new', 'queued')
         self.assertEqual(self.b.forecast()['next_selections'][0]['model'], 'arbitrary:new')
         with self.b.db:
             self.b.db.execute("UPDATE jobs SET state='running' WHERE id='one'")
@@ -60,13 +61,13 @@ class ModelIdentityTests(unittest.TestCase):
         self.assertEqual(self.b.terminal_history()['items'][0]['model'], 'arbitrary:new')
 
     def test_missing_invalid_and_non_string_historical_identity(self):
-        self.insert('old', 'interactive', 'legacy', None, 'failed')
+        self.insert('old', TEXT, 'legacy', None, 'failed')
         for payload, result in [('{}', None), ('broken', 'broken'),
                                 ('{"model":42}', '{"model":{"private":"PRIVATE"}}')]:
             with self.b.db:
                 self.b.db.execute('UPDATE jobs SET payload=?,result_json=? WHERE id=?', (payload, result, 'old'))
             row = self.b.terminal_history()['items'][0]
-            self.assertEqual(row['model'], PROFILES['interactive'].model)
+            self.assertEqual(row['model'], PROFILES[TEXT].model)
             self.assertEqual(row['model_identity_source'], 'profile_default')
             self.assertIsNone(row['observed_model'])
             self.assertNotIn('PRIVATE', json.dumps(row))
@@ -76,7 +77,7 @@ class ModelIdentityTests(unittest.TestCase):
             self.b.db.executemany(
                 'INSERT INTO jobs(id,profile,kind,source,payload,state,created,finished,producer_attempt_id) '
                 'VALUES(?,?,?,?,?,?,?,?,?)',
-                ((str(i), 'interactive', 'generate', 'bulk', '{"model":"generic"}',
+                ((str(i), TEXT, 'chat', 'bulk', '{"model":"generic"}',
                   'completed', i, i, 'hidden' if i % 2 else None) for i in range(400)))
         calls = []
         # Instrument the actual SQL projection, not a simplified EXPLAIN query.

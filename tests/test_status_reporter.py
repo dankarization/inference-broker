@@ -19,6 +19,7 @@ from broker.status_reporter import (
     previous_closed_hour,
     run_report,
 )
+from support import TEXT
 
 
 class NoopOllama:
@@ -90,7 +91,7 @@ class StatusReporterTests(unittest.TestCase):
         self.db.execute(
             "INSERT INTO jobs(id,profile,kind,source,payload,state,created,queued_at,"
             "source_item_id,external_id,started,finished,retry_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (ident, "batch-video", "generate", source, "{}", state, created, created,
+            (ident, TEXT, "chat", source, "{}", state, created, created,
              ident, None,
              self.start.timestamp() + started_offset if started_offset is not None else None,
              self.start.timestamp() + finished_offset if finished_offset is not None else None,

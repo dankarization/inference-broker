@@ -16,6 +16,7 @@ from broker.dashboard_assets import DashboardAssets
 from broker.profiles import PROFILES
 from broker.http import serve
 from broker.service import Broker, SourcePolicy
+from support import TEXT, chat
 
 
 class FakeOllama:
@@ -46,7 +47,7 @@ class DashboardTests(unittest.TestCase):
                 broker.db.execute(
                     'INSERT INTO jobs(id,profile,kind,source,payload,state,created,started,finished) '
                     'VALUES(?,?,?,?,?,?,?,?,?)',
-                    (job_id, 'interactive', 'generate', 'source', '{"secret":"private"}',
+                    (job_id, TEXT, 'chat', 'source', '{"secret":"private"}',
                      state, finished - 3600, started, finished),
                 )
         first = broker.terminal_history(limit=2)
@@ -54,7 +55,7 @@ class DashboardTests(unittest.TestCase):
         rows = first['items'] + second['items']
         self.assertEqual(len(rows), 4)
         for row in rows:
-            self.assertEqual(row['model'], PROFILES['interactive'].model)
+            self.assertEqual(row['model'], PROFILES[TEXT].model)
             self.assertEqual(row['finished_display'], '28/10/2026, 17:52:17')
             self.assertEqual(row['model_turn_seconds'], 12.25 if row['id'] == 'done' else None)
         self.assertNotIn('private', json.dumps(rows))
@@ -108,7 +109,7 @@ class DashboardTests(unittest.TestCase):
                 broker.db.execute(
                     "INSERT INTO jobs(id,profile,kind,source,payload,state,created,finished,attempt_count) "
                     "VALUES(?,?,?,?,?,?,?,?,?)",
-                    (f"terminal-{index:02d}", "interactive", "generate", "history", payload,
+                    (f"terminal-{index:02d}", TEXT, "chat", "history", payload,
                      "completed", float(index), float(index), index % 3 + 1),
                 )
         first_plan = " ".join(row[3] for row in broker.db.execute(
@@ -257,7 +258,7 @@ class DashboardTests(unittest.TestCase):
                 ") VALUES (?,?,?,?,?,?,?,?,?)",
                 [
                     (
-                        f"history-{index}", "interactive", "generate", "archive",
+                        f"history-{index}", TEXT, "chat", "archive",
                         payload, "completed", float(index), float(index), float(index),
                     )
                     for index in range(2_000)
@@ -267,7 +268,7 @@ class DashboardTests(unittest.TestCase):
                 "INSERT INTO jobs("
                 "id,profile,kind,source,payload,state,created,finished,queued_at"
                 ") VALUES (?,?,?,?,?,?,?,?,?)",
-                ("history", "interactive", "generate", "history", payload,
+                ("history", TEXT, "chat", "history", payload,
                  "completed", 1.0, 99_999.0, 1.0),
             )
             broker.db.execute(
@@ -316,7 +317,7 @@ class DashboardTests(unittest.TestCase):
                 "INSERT INTO jobs(id,profile,kind,source,payload,state,created,queued_at) "
                 "VALUES(?,?,?,?,?,?,?,?)",
                 [
-                    (f"queued-{index}", "interactive", "generate", "payload-source",
+                    (f"queued-{index}", TEXT, "chat", "payload-source",
                      payload, "queued", float(index), float(index))
                     for index in range(500)
                 ],
@@ -357,7 +358,7 @@ class DashboardTests(unittest.TestCase):
         db = tempfile.NamedTemporaryFile()
         self.addCleanup(db.close)
         broker = Broker(db.name, FakeOllama(), FakeWol())
-        broker.submit("interactive", "generate", {"prompt": "must not become zero"})
+        broker.submit(TEXT, "chat", chat("must not become zero"))
         server = serve(broker, port=0)
         self.addCleanup(server.server_close)
 
@@ -446,7 +447,7 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(regenerate.call_count, 2)
 
             etag = aged_headers["ETag"]
-            broker.submit("interactive", "generate", {"prompt": "changed"})
+            broker.submit(TEXT, "chat", chat("changed"))
             status, body, changed_headers = get({"If-None-Match": etag})
             self.assertEqual(status, 200)
             self.assertTrue(body)
@@ -465,11 +466,11 @@ class DashboardTests(unittest.TestCase):
         }}, policy_file); policy_file.close()
         self.addCleanup(lambda: __import__("os").unlink(policy_file.name))
         policy = SourcePolicy(policy_file.name)
-        completed_recent = broker.submit("batch-video", "generate", {"prompt": "do-not-expose"}, source="dashboard-source")["id"]
-        completed_old = broker.submit("batch-video", "generate", {"prompt": "also-private"}, source="dashboard-source")["id"]
-        running = broker.submit("batch-video", "generate", {}, source="dashboard-source")["id"]
+        completed_recent = broker.submit(TEXT, "chat", chat("do-not-expose"), source="dashboard-source")["id"]
+        completed_old = broker.submit(TEXT, "chat", chat("also-private"), source="dashboard-source")["id"]
+        running = broker.submit(TEXT, "chat", chat(), source="dashboard-source")["id"]
         # An old persisted job remains visible even if its source is not registered.
-        broker.submit("batch-video", "generate", {}, source="omitted-source")
+        broker.submit(TEXT, "chat", chat(), source="omitted-source")
         with broker.db:
             broker.db.execute("UPDATE jobs SET state='completed',finished=? WHERE id=?", (99_000, completed_recent))
             broker.db.execute("UPDATE jobs SET state='completed',finished=? WHERE id=?", (10_000, completed_old))

@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 import websockets
 from broker.service import Broker, SourcePolicy
 from broker.http import serve
+from support import TEXT
 
 class Ollama:
     def ps(self): return {"models": []}
@@ -32,11 +33,11 @@ async def run():
             b.db.executemany(
                 "INSERT INTO jobs(id,profile,kind,source,payload,state,created,queued_at,finished) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
-                ((f"j{i:04}", "interactive", "generate", "history", "{}", "completed", i, i, i) for i in range(100)))
+                ((f"j{i:04}", TEXT, "chat", "history", "{}", "completed", i, i, i) for i in range(100)))
             b.db.executemany(
                 "INSERT INTO jobs(id,profile,kind,source,payload,state,created,queued_at,external_id) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
-                ((f"q{i:04}", "interactive", "generate", "nextcloud",
+                ((f"q{i:04}", TEXT, "chat", "nextcloud",
                   '{"model":"synthetic","prompt":"fixture"}', "queued", i, i, f"q{i:04}")
                  for i in range(25)))
         assert b.dispatch_once(policy=policy)  # Real claim, fake executor only.

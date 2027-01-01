@@ -8,12 +8,14 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from broker.compat import validate_olya_decision_payload
 from broker.http import serve
 from broker.policy import (
     SourcePolicyError,
     normalize_source_policy,
     source_policy_write_lock,
 )
+from broker.profiles import STRATA_MODEL
 from broker.service import Broker, SourcePolicy
 from broker.storage import (
     MAX_JOURNAL_SIZE_LIMIT_BYTES,
@@ -25,6 +27,7 @@ from broker.storage import (
     migrate_storage_schema,
     storage_schema_report,
 )
+from support import ANSWER, FakeStrata, TEXT, VIDEO, video
 
 
 class FakeOllama:
@@ -75,14 +78,14 @@ class ProducerStorageTests(unittest.TestCase):
         }
         self.policy_path.write_text(json.dumps({
             "version": 1,
-            "sources": {"producer": source},
+            "sources": {VIDEO: source},
         }), encoding="utf-8")
 
     def _admit(
         self, external_id="external-1", producer_attempt_id="attempt-1", input_ref=None,
-        profile="interactive", kind="generate", source="producer",
+        profile=VIDEO, kind="generate", payload=None, source=VIDEO,
     ):
-        payload = {"prompt": external_id}
+        payload = payload or video(external_id)
         input_hash, input_bytes = content_evidence(payload)
         return self.broker.submit(
             profile, kind, payload, source=source,
@@ -103,7 +106,7 @@ class ProducerStorageTests(unittest.TestCase):
         )
 
     def _complete(self, job):
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         status = self.broker.compact_status(job["id"])
         self.assertEqual(status["state"], "completed")
         return status
@@ -112,7 +115,7 @@ class ProducerStorageTests(unittest.TestCase):
         status = self.broker.compact_status(job["id"])
         return self.broker.acknowledge_input(job["id"], {
             "job_id": job["id"],
-            "producer": "producer",
+            "producer": VIDEO,
             "producer_attempt_id": status["producer_attempt_id"],
             "storage_ref": status["input_ref"],
             "input_hash": status["input_hash"],
@@ -124,7 +127,7 @@ class ProducerStorageTests(unittest.TestCase):
     def _ack(job, status, **overrides):
         return {
             "job_id": job["id"],
-            "producer": "producer",
+            "producer": VIDEO,
             "producer_attempt_id": "attempt-1",
             "storage_ref": f"producer://results/{job['id']}",
             "result_hash": status["result_hash"],
@@ -218,15 +221,15 @@ class ProducerStorageTests(unittest.TestCase):
         for field in ("compaction_grace_seconds", "quarantine_grace_seconds"):
             for value in (float("nan"), float("inf"), float("-inf"), 10 ** 1000):
                 raw = {
-                    "sources": {"producer": {field: value}},
+                    "sources": {VIDEO: {field: value}},
                 }
                 with self.subTest(field=field, value=value), self.assertRaisesRegex(
                     SourcePolicyError, "finite non-negative",
                 ):
                     normalize_source_policy(raw)
-        last_known_good = self.policy.storage_config("producer")
+        last_known_good = self.policy.storage_config(VIDEO)
         self._write_policy(compaction_grace_seconds=10 ** 1000)
-        self.assertEqual(self.policy.storage_config("producer"), last_known_good)
+        self.assertEqual(self.policy.storage_config(VIDEO), last_known_good)
 
     def test_non_string_storage_mode_is_rejected_and_hot_reload_keeps_policy(self):
         for value in ([], {}):
@@ -234,23 +237,23 @@ class ProducerStorageTests(unittest.TestCase):
                 SourcePolicyError, "producer_storage_mode must be",
             ):
                 normalize_source_policy({
-                    "sources": {"producer": {"producer_storage_mode": value}},
+                    "sources": {VIDEO: {"producer_storage_mode": value}},
                 })
         self.assertEqual(
-            self.policy.storage_config("producer")["producer_storage_mode"],
+            self.policy.storage_config(VIDEO)["producer_storage_mode"],
             "producer_owned",
         )
         self._write_policy(producer_storage_mode=[])
         self.assertEqual(
-            self.policy.storage_config("producer")["producer_storage_mode"],
+            self.policy.storage_config(VIDEO)["producer_storage_mode"],
             "producer_owned",
         )
 
     def test_legacy_callers_still_admit_dispatch_and_fetch_full_result(self):
         job = self.broker.submit(
-            "interactive", "generate", {"prompt": "legacy"}, source="producer",
+            VIDEO, "generate", video("legacy"), source=VIDEO,
         )
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         fetched = self.broker.status(job["id"])
         self.assertEqual(fetched["state"], "completed")
         self.assertEqual(fetched["payload"], {})
@@ -322,7 +325,7 @@ class ProducerStorageTests(unittest.TestCase):
         status = self.broker.compact_status(job["id"])
         body = {
             "job_id": job["id"],
-            "producer": "producer",
+            "producer": VIDEO,
             "producer_attempt_id": "attempt-1",
             "storage_ref": status["input_ref"],
             "input_hash": status["input_hash"],
@@ -358,8 +361,6 @@ class ProducerStorageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "idempotency conflict"):
             self._admit(input_ref="producer://inputs/changed")
         with self.assertRaisesRegex(ValueError, "idempotency conflict"):
-            self._admit(profile="cron")
-        with self.assertRaisesRegex(ValueError, "idempotency conflict"):
             self._admit(kind="chat")
         self.assertEqual(
             self.broker.compact_status(first["id"])["producer_attempt_id"], "attempt-1",
@@ -386,11 +387,12 @@ class ProducerStorageTests(unittest.TestCase):
     def test_producer_storage_retry_cannot_drop_capability_or_bypass_auth(self):
         external_id = "protected-retry"
         policy = json.loads(self.policy_path.read_text(encoding="utf-8"))
-        policy["sources"]["olya-vision"] = dict(policy["sources"]["producer"])
+        policy["sources"]["olya-decision"] = dict(policy["sources"][VIDEO])
         self.policy_path.write_text(json.dumps(policy), encoding="utf-8")
-        job = self._admit(external_id=external_id, source="olya-vision")
-        self.assertTrue(self.broker.dispatch_once(frozenset({"olya-vision"})))
-        self.assertEqual(self.broker.status(job["id"])["state"], "completed")
+        payload = validate_olya_decision_payload(
+            {"model": STRATA_MODEL, "prompt": external_id, "format": {"type": "object"}})
+        job = self._admit(external_id=external_id, source="olya-decision",
+                          profile="olya-decision-qwen4", payload=payload)
         server = serve(
             self.broker, port=0, policy=self.policy,
             storage_token="test-storage-token-with-at-least-32-characters",
@@ -402,10 +404,10 @@ class ProducerStorageTests(unittest.TestCase):
         request = Request(
             f"http://127.0.0.1:{server.server_port}/v1/jobs",
             data=json.dumps({
-                "profile": "interactive",
+                "profile": "olya-decision-qwen4",
                 "kind": "generate",
-                "payload": {"prompt": external_id},
-                "source": "olya-vision",
+                "payload": payload,
+                "source": "olya-decision",
                 "source_item_id": external_id,
                 "external_id": external_id,
             }).encode(),
@@ -422,16 +424,16 @@ class ProducerStorageTests(unittest.TestCase):
 
     def test_legacy_non_idempotent_source_may_reuse_external_id(self):
         first = self.broker.submit(
-            "interactive", "generate", {"prompt": "first"},
-            source="producer", external_id="reused-legacy-correlation",
+            VIDEO, "generate", video("first"),
+            source=VIDEO, external_id="reused-legacy-correlation",
         )
         second = self.broker.submit(
-            "interactive", "generate", {"prompt": "second"},
-            source="producer", external_id="reused-legacy-correlation",
+            VIDEO, "generate", video("second"),
+            source=VIDEO, external_id="reused-legacy-correlation",
         )
         self.assertNotEqual(first["id"], second["id"])
-        self.assertEqual(first["payload"], {"prompt": "first"})
-        self.assertEqual(second["payload"], {"prompt": "second"})
+        self.assertEqual(first["payload"], video("first"))
+        self.assertEqual(second["payload"], video("second"))
 
     def test_cleanup_requires_all_source_and_receipt_guards(self):
         self._write_policy(ack_required=True, legacy_result_fallback=False)
@@ -457,22 +459,22 @@ class ProducerStorageTests(unittest.TestCase):
                 (cancel_requested["id"],),
             )
         with self.assertRaises(StorageContractError):
-            self.broker.storage_maintenance("producer")
+            self.broker.storage_maintenance(VIDEO)
 
         self._write_policy(
             ack_required=True, compaction_enabled=True, legacy_result_fallback=False,
         )
-        tiny_budget = self.broker.storage_maintenance("producer", max_bytes=1)
+        tiny_budget = self.broker.storage_maintenance(VIDEO, max_bytes=1)
         self.assertEqual(tiny_budget["candidate_count"], 0)
         self.assertEqual(tiny_budget["skipped_oversize"], 2)
-        preview = self.broker.storage_maintenance("producer")
+        preview = self.broker.storage_maintenance(VIDEO)
         self.assertEqual(preview["job_ids"], [job["id"], input_unacked["id"]])
         quarantined = self.broker.storage_maintenance(
-            "producer", operation="quarantine", confirm=True,
+            VIDEO, operation="quarantine", confirm=True,
         )
         self.assertEqual(quarantined["changed"], 2)
         compacted = self.broker.storage_maintenance(
-            "producer", operation="compact", confirm=True,
+            VIDEO, operation="compact", confirm=True,
         )
         self.assertEqual(compacted["changed"], 2)
         self.assertEqual(self.broker.status(job["id"])["payload"], {})
@@ -490,7 +492,7 @@ class ProducerStorageTests(unittest.TestCase):
             ("omitted-temporary-input", False),
             ("explicit-temporary-input", True),
         ):
-            payload = {"prompt": external_id}
+            payload = video(external_id)
             capability = {
                 "producer_attempt_id": "attempt-1",
                 "result": {"mode": "producer_owned", "schema_version": "result-v1"},
@@ -498,7 +500,7 @@ class ProducerStorageTests(unittest.TestCase):
             if explicit_input:
                 capability["input"] = {"mode": "broker_temporary"}
             job = self.broker.submit(
-                "interactive", "generate", payload, source="producer",
+                VIDEO, "generate", payload, source=VIDEO,
                 source_item_id=external_id, external_id=external_id,
                 producer_storage=capability,
             )
@@ -508,13 +510,13 @@ class ProducerStorageTests(unittest.TestCase):
         self._write_policy(
             ack_required=True, compaction_enabled=True, legacy_result_fallback=False,
         )
-        preview = self.broker.storage_maintenance("producer")
+        preview = self.broker.storage_maintenance(VIDEO)
         self.assertEqual(preview["job_ids"], [job["id"] for job, _ in jobs])
         self.broker.storage_maintenance(
-            "producer", operation="quarantine", confirm=True,
+            VIDEO, operation="quarantine", confirm=True,
         )
         self.broker.storage_maintenance(
-            "producer", operation="compact", confirm=True,
+            VIDEO, operation="compact", confirm=True,
         )
         for job, payload in jobs:
             self.assertEqual(self.broker.status(job["id"])["payload"], {})
@@ -542,7 +544,7 @@ class ProducerStorageTests(unittest.TestCase):
             self.broker.db.execute(
                 "UPDATE jobs SET compaction_after=2 WHERE id=?", (jobs[1]["id"],),
             )
-        preview = self.broker.storage_maintenance("producer", max_bytes=1024)
+        preview = self.broker.storage_maintenance(VIDEO, max_bytes=1024)
         self.assertEqual(preview["job_ids"], [jobs[1]["id"]])
         self.assertEqual(preview["skipped_oversize"], 1)
 
@@ -561,7 +563,7 @@ class ProducerStorageTests(unittest.TestCase):
             started.set()
             try:
                 self.broker.storage_maintenance(
-                    "producer", operation="quarantine", confirm=True,
+                    VIDEO, operation="quarantine", confirm=True,
                 )
             except Exception as error:
                 errors.append(error)
@@ -600,7 +602,7 @@ class ProducerStorageTests(unittest.TestCase):
         self._write_policy(
             ack_required=True, compaction_enabled=True, legacy_result_fallback=False,
         )
-        preview = self.broker.storage_maintenance("producer")
+        preview = self.broker.storage_maintenance(VIDEO)
         self.assertEqual(preview["job_ids"], [])
         for job_id in jobs:
             self.assertEqual(self.broker.compact_status(job_id)["compaction_state"], "full")
@@ -615,7 +617,7 @@ class ProducerStorageTests(unittest.TestCase):
                     StorageContractError, "confirm=true",
                 ):
                     self.broker.storage_maintenance(
-                        "producer", operation=operation, confirm=confirm,
+                        VIDEO, operation=operation, confirm=confirm,
                     )
 
     def test_receipt_repairs_derived_state_after_restart(self):
@@ -670,9 +672,9 @@ class ProducerStorageTests(unittest.TestCase):
 
     def test_storage_health_excludes_non_ack_capable_legacy_results(self):
         legacy = self.broker.submit(
-            "interactive", "generate", {"prompt": "legacy-health"}, source="producer",
+            VIDEO, "generate", video("legacy-health"), source=VIDEO,
         )
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         self.assertEqual(self.broker.status(legacy["id"])["state"], "completed")
         producer = self._admit(external_id="producer-health")
         self._complete(producer)
@@ -706,17 +708,14 @@ class ProducerStorageTests(unittest.TestCase):
     def test_syncopia_freeform_http_preserves_storage_auth_and_ack(self):
         source = "syncopia-telegram-memory"
         raw = json.loads(self.policy_path.read_text())
-        raw["sources"][source] = raw["sources"].pop("producer")
+        raw["sources"][source] = raw["sources"].pop(VIDEO)
         raw["sources"][source]["producer_storage_mode"] = "hybrid"
         self.policy_path.write_text(json.dumps(raw))
-        self.broker.ollama.ps = lambda: {"models": [{"name": "qwen3.8:ad-iq2-xs"}]}
+        self.broker.ollama.ps = lambda: {"models": []}
         requests = []
-        def run(kind, payload):
-            requests.append((kind, payload))
-            return {"done": True, "message": {"role": "assistant", "content": "Свободная сводка."}}
-        self.broker.ollama.run = run
+        self.broker.strata = FakeStrata(requests)
         body = {
-            "profile": "syncopia-memory-qwen38", "kind": "chat", "source": source,
+            "profile": "syncopia-memory-qwen4", "kind": "chat", "source": source,
             "external_id": "freeform-protected", "source_item_id": "synthetic",
             "payload": {"messages": [{"role": "system", "content": "Краткая сводка."},
                                      {"role": "user", "content": "Только синтетические данные."}],
@@ -750,7 +749,7 @@ class ProducerStorageTests(unittest.TestCase):
             call(job_path)
         self.assertEqual(denied.exception.code, 401)
         result = call(job_path, authorized=True)
-        self.assertEqual(result["result"]["message"]["content"], "Свободная сводка.")
+        self.assertEqual(result["result"]["message"]["content"], ANSWER["message"]["content"])
         status = self.broker.compact_status(job["id"])
         ack = self._ack(job, status, producer=source, producer_attempt_id="freeform-attempt-1",
                         schema_version="freeform-v1")
@@ -762,10 +761,10 @@ class ProducerStorageTests(unittest.TestCase):
         self.assertEqual(call("/v1/jobs", body, True)["id"], job["id"])
         self.assertFalse(self.broker.dispatch_once(frozenset({source})))
         self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0][1]["think"], "low")
-        self.assertEqual(requests[0][1]["messages"], body["payload"]["messages"])
-        self.assertNotIn("format", requests[0][1])
-        self.assertNotIn("response_format", requests[0][1])
+        self.assertEqual(requests[0][2]["think"], "low")
+        self.assertEqual(requests[0][2]["messages"], body["payload"]["messages"])
+        self.assertNotIn("format", requests[0][2])
+        self.assertNotIn("response_format", requests[0][2])
         self.assertEqual(self.broker.compact_status(job["id"])["delivery_state"], "acked")
 
     def test_public_reads_protect_producer_jobs_and_storage_evidence(self):
@@ -774,11 +773,11 @@ class ProducerStorageTests(unittest.TestCase):
         self._ack_input(job)
         self.broker.acknowledge_result(job["id"], self._ack(job, status))
         legacy = self.broker.submit(
-            "interactive", "generate", {"prompt": "legacy-public-read"},
-            source="producer", source_item_id="legacy-public-read",
+            VIDEO, "generate", video("legacy-public-read"),
+            source=VIDEO, source_item_id="legacy-public-read",
             external_id="legacy-public-read",
         )
-        self.assertTrue(self.broker.dispatch_once(frozenset({"producer"})))
+        self.assertTrue(self.broker.dispatch_once(frozenset({VIDEO})))
         protected_queued = self._admit(external_id="protected-dashboard-queued")
         protected_active = self._admit(external_id="protected-dashboard-active")
         with self.broker.db:
@@ -814,7 +813,7 @@ class ProducerStorageTests(unittest.TestCase):
         self.assertIn("result", protected)
 
         correlation_path = (
-            "/v1/correlations?source=producer&external_id=protected-public-read"
+            "/v1/correlations?source=shutterstock-video&external_id=protected-public-read"
         )
         self.assertEqual(get(correlation_path)["jobs"], [])
         self.assertEqual(
@@ -888,12 +887,12 @@ class ProducerStorageTests(unittest.TestCase):
         queued = self._admit(external_id="protected-bulk-queued")
         failed = self._admit(external_id="protected-bulk-failed")
         legacy_queued = self.broker.submit(
-            "interactive", "generate", {"prompt": "legacy-bulk-queued"},
-            source="producer",
+            VIDEO, "generate", video("legacy-bulk-queued"),
+            source=VIDEO,
         )
         legacy_failed = self.broker.submit(
-            "interactive", "generate", {"prompt": "legacy-bulk-failed"},
-            source="producer",
+            VIDEO, "generate", video("legacy-bulk-failed"),
+            source=VIDEO,
         )
         with self.broker.db:
             self.broker.db.execute(
@@ -921,12 +920,12 @@ class ProducerStorageTests(unittest.TestCase):
 
         operations = (
             (
-                "/v1/sources/producer/queued/cancel",
+                "/v1/sources/shutterstock-video/queued/cancel",
                 (queued["id"], legacy_queued["id"]),
                 "queued",
             ),
             (
-                "/v1/sources/producer/failed/retry",
+                "/v1/sources/shutterstock-video/failed/retry",
                 (failed["id"], legacy_failed["id"]),
                 "failed",
             ),
@@ -948,8 +947,8 @@ class ProducerStorageTests(unittest.TestCase):
     def test_public_audit_reads_use_persisted_visibility_indexes(self):
         protected = self._admit(external_id="protected-audit-index")
         legacy = self.broker.submit(
-            "interactive", "generate", {"prompt": "legacy-audit-index"},
-            source="producer",
+            VIDEO, "generate", video("legacy-audit-index"),
+            source=VIDEO,
         )
         visibility = dict(self.broker.db.execute(
             "SELECT job_id,producer_storage FROM audit_events "
@@ -1060,7 +1059,7 @@ class ProducerStorageTests(unittest.TestCase):
         cases = (
             ("input-received", {
                 "job_id": job["id"],
-                "producer": "producer",
+                "producer": VIDEO,
                 "producer_attempt_id": "attempt-1",
                 "storage_ref": "http://[broken",
                 "input_hash": input_status["input_hash"],

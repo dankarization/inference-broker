@@ -5,7 +5,6 @@ import json
 import os
 import tempfile
 import unittest
-from dataclasses import replace
 from unittest.mock import patch
 
 from broker import residency, voice, voice_gpu
@@ -14,6 +13,7 @@ from broker.profiles import PROFILES
 from test_batch_scheduler import FakeWol, MutableClock
 from test_broker import FakeOllama
 from test_voice_gpu import PROFILE, ready
+from support import ANSWER, TEXT, TEXT_MODEL, chat
 
 AUDIO = {"filename": "audio.ogg", "audio_base64": base64.b64encode(b"synthetic audio").decode()}
 
@@ -33,13 +33,12 @@ class ResidencyTests(unittest.TestCase):
 
     def test_only_pending_gpu_voice_shortens_request_not_preload_or_profile(self):
         broker = self.make()
-        llm = broker.submit("interactive", "generate", {"prompt": "synthetic"})
+        llm = broker.submit(TEXT, "chat", chat("synthetic"))
         self.clock.advance(1)
         broker.submit(PROFILE, "transcribe", AUDIO, source="local-voice")
         self.assertTrue(broker.dispatch_once())
         requests = [c[2] for c in self.calls if isinstance(c, tuple) and c[0] == "run"]
-        self.assertEqual([r["keep_alive"] for r in requests], ["180s", "30s"])
-        self.assertEqual(PROFILES["interactive"].keep_alive_seconds, 180)
+        self.assertEqual([r["keep_alive"] for r in requests], ["300s", "30s"])
         result = broker.status(llm["id"])["result"]
         self.assertEqual(result["_broker_residency"]["effective_keep_alive_seconds"], 30)
         self.assertFalse(any(isinstance(c, tuple) and c[0] == "unload" for c in self.calls))
@@ -50,13 +49,13 @@ class ResidencyTests(unittest.TestCase):
         def forged(kind, request):
             return dict(real_run(kind, request), _broker_residency={"reason": "forged"})
         self.ollama.run = forged
-        jobs = [broker.submit("interactive", "generate", {"prompt": str(i)}) for i in range(2)]
+        jobs = [broker.submit(TEXT, "chat", chat(str(i))) for i in range(2)]
         for job in jobs:
             broker.dispatch_once()
         for job in jobs:
             self.assertNotIn("_broker_residency", broker.status(job["id"])["result"])
         requests = [c[2] for c in self.calls if isinstance(c, tuple) and c[0] == "run"]
-        self.assertTrue(all(r["keep_alive"] == "180s" for r in requests))
+        self.assertTrue(all(r["keep_alive"] == "300s" for r in requests))
         self.assertEqual(sum(r.get("prompt") == "" for r in requests), 1)
 
     def test_pending_voice_can_cost_a_reload_after_a_thirty_one_second_llm_gap(self):
@@ -76,7 +75,7 @@ class ResidencyTests(unittest.TestCase):
             self.ollama.ps=ps
             self.ollama.run=run
             for i in range(2):
-                broker.submit('interactive','generate',{'prompt':str(i)})
+                broker.submit(TEXT,'chat',chat(str(i)))
                 self.clock.advance(1)
             broker.submit(PROFILE,'transcribe',AUDIO,source='local-voice')
             policy=residency.inference_policy if adaptive else lambda b,p:(p.keep_alive_seconds,None)
@@ -101,28 +100,28 @@ class ResidencyTests(unittest.TestCase):
                 with open(path, "w") as f:
                     json.dump({"sources": {"local-voice": {"enabled": enabled}}}, f)
                 broker.use_source_policy(SourcePolicy(path))
-                self.assertEqual(residency.inference_policy(broker, PROFILES["interactive"]), (180, None))
+                self.assertEqual(residency.inference_policy(broker, PROFILES[TEXT]), (300, None))
 
-    def test_all_gpu_routes_are_demand_including_contour_and_native_asr(self):
+    def test_all_gpu_routes_are_demand_including_contour(self):
         broker = self.make()
         job = broker.submit(PROFILE, "transcribe", AUDIO, source="local-voice")
-        for profile in (*voice._HTTP_WORKERS, voice.voice_contour.PROFILE, "stt-whisper"):
+        for profile in (*voice._HTTP_WORKERS, voice.voice_contour.PROFILE):
             with self.subTest(profile=profile):
                 broker.db.execute("UPDATE jobs SET profile=? WHERE id=?", (profile, job["id"]))
-                self.assertEqual(residency.inference_policy(broker, PROFILES["interactive"])[0], 30)
+                self.assertEqual(residency.inference_policy(broker, PROFILES[TEXT])[0], 30)
 
     def test_late_voice_arrival_does_not_rewrite_inflight_or_unload(self):
         broker = self.make()
-        llm = broker.submit("interactive", "generate", {"prompt": "synthetic"})
+        llm = broker.submit(TEXT, "chat", chat("synthetic"))
         run = self.ollama.run
         def late(kind, request):
-            if request.get("prompt") == "synthetic":
+            if "messages" in request:
                 broker.submit(PROFILE, "transcribe", AUDIO, source="local-voice")
             return run(kind, request)
         self.ollama.run = late
         broker.dispatch_once()
         self.assertNotIn("_broker_residency", broker.status(llm["id"])["result"])
-        self.assertEqual(self.calls[-1][2]["keep_alive"], "180s")
+        self.assertEqual(self.calls[-1][2]["keep_alive"], "300s")
 
     def test_timing_emits_on_failure_without_payload_or_raw_error(self):
         broker = self.make()
@@ -162,14 +161,14 @@ class ResidencyTests(unittest.TestCase):
         loads = 0
         requests = []
         def ps(**kwargs):
-            return {"models": [{"name": "nemotron3:33b"}] if clock() < expires else []}
+            return {"models": [{"name": TEXT_MODEL}] if clock() < expires else []}
         def run(kind, request):
             nonlocal expires, loads
             requests.append(dict(request))
             if request.get("prompt") == "":
                 loads += 1
             expires = clock() + float(request["keep_alive"].removesuffix("s"))
-            return {"done": True}
+            return dict(ANSWER)
         self.ollama.ps = ps
         self.ollama.is_ready = lambda model: bool(ps()["models"])
         self.ollama.run = run
@@ -184,8 +183,7 @@ class ResidencyTests(unittest.TestCase):
         policy = residency.inference_policy if adaptive else default_policy
         start = clock()
         events = []
-        with patch.dict(PROFILES, {"interactive": replace(PROFILES["interactive"], keep_alive_seconds=300)}), \
-                patch.object(residency, "inference_policy", side_effect=policy), \
+        with patch.object(residency, "inference_policy", side_effect=policy), \
                 patch.object(voice_gpu.time, "monotonic", side_effect=clock), \
                 patch.object(voice_gpu.time, "perf_counter", side_effect=clock), \
                 patch.object(voice_gpu.time, "sleep", side_effect=clock.advance), \
@@ -196,7 +194,7 @@ class ResidencyTests(unittest.TestCase):
                 self.assertLogs(voice_gpu.LOGGER, level="INFO") as logs:
             for i in range(12):
                 # A 300s lane models the incident TTL, with no native inference.
-                llm = broker.submit("interactive", "generate", {"prompt": "synthetic"})
+                llm = broker.submit(TEXT, "chat", chat("synthetic"))
                 broker.db.execute("UPDATE jobs SET queued_at=queued_at-1 WHERE id=?", (llm["id"],))
                 job = broker.submit(PROFILE, "transcribe", AUDIO, source="local-voice")
                 broker.dispatch_once()

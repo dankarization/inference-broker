@@ -3,6 +3,7 @@ import threading
 import unittest
 from unittest.mock import Mock
 from broker.service import Broker
+from support import ANSWER, TEXT, chat
 
 
 class QueuePauseTests(unittest.TestCase):
@@ -13,12 +14,12 @@ class QueuePauseTests(unittest.TestCase):
         self.backend = Mock()
         self.backend.ps.return_value = {'models': [{'name': 'qwen3.5:9b'}]}
         self.backend.is_ready.return_value = True
-        self.backend.run.return_value = {'done': True}
+        self.backend.run.return_value = dict(ANSWER)
         self.broker = Broker(self.path, self.backend, Mock(), clock=lambda: 100)
         self.addCleanup(self.broker.db.close)
 
     def submit(self):
-        return self.broker.submit('interactive', 'generate', {'prompt': 'test'}, source='alpha')
+        return self.broker.submit(TEXT, 'chat', chat('test'), source='alpha')
 
     def test_pause_persists_allows_enqueue_and_resume(self):
         self.broker.set_queue_paused(True)
@@ -41,7 +42,7 @@ class QueuePauseTests(unittest.TestCase):
             started.set()
             if not release.wait(5):
                 raise RuntimeError('test timed out')
-            return {'done': True}
+            return dict(ANSWER)
         self.backend.run.side_effect = run
         job = self.submit()
         worker = threading.Thread(target=self.broker.dispatch_once)
@@ -96,19 +97,3 @@ class QueuePauseTests(unittest.TestCase):
                 thread.join(5)
             self.assertFalse(thread.is_alive())
         self.assertFalse(self.broker.dashboard()['queue_paused'])
-
-    def test_pause_releases_only_idle_whisper_owner_before_ollama_unload(self):
-        executor = Mock()
-        executor.can_release.return_value = False
-        executor.release_idle.return_value = False
-        self.broker.whisper_executor = executor
-        self.broker.set_executor_fence('warm-owner', 'finished-job')
-        self.broker.set_queue_paused(True)
-        self.assertFalse(self.broker.dispatch_once())
-        executor.release_idle.assert_called_once_with(self.broker)
-        self.backend.unload.assert_not_called()
-        self.assertIsNotNone(self.broker.executor_fence())
-        executor.can_release.return_value = True
-        self.assertFalse(self.broker.dispatch_once())
-        self.assertIsNone(self.broker.executor_fence())
-        self.backend.unload.assert_called_once_with('qwen3.5:9b')
