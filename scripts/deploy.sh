@@ -23,6 +23,8 @@ start() {
   install -m 644 "$root/current/systemd/$unit.service" ~/.config/systemd/user/
   systemctl --user daemon-reload
   systemctl --user restart "$unit"
+  # They run from the release folder, which a later deploy removes.
+  systemctl --user try-restart 'voice-laptop@*'
   for _ in $(seq 60); do
     curl -sf -m 2 "$url/healthz" >/dev/null && return 0
     sleep 0.5

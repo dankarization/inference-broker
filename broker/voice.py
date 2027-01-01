@@ -90,6 +90,25 @@ def validate(payload, profile):
     return result
 
 
+def audio_seconds(payload):
+    """Length of the recording; for unknown formats a guess that is rather too long."""
+    audio = base64.b64decode(payload['audio_base64'])
+    try:
+        if audio.startswith(b'RIFF'):
+            with wave.open(io.BytesIO(audio), 'rb') as stream:
+                return stream.getnframes() / stream.getframerate()
+        if audio.startswith(b'fLaC'):
+            info = int.from_bytes(audio[18:26], 'big')  # 20 bits rate, 8 bits format, 36 bits length
+            if info & (1 << 36) - 1:
+                return (info & (1 << 36) - 1) / (info >> 44)
+        if audio.startswith(b'OggS') and b'OpusHead' in audio[:64]:
+            page = audio.rindex(b'OggS')
+            return int.from_bytes(audio[page + 6:page + 14], 'little') / 48000
+    except (wave.Error, EOFError, ValueError, ZeroDivisionError):
+        pass
+    return len(audio) / 2000  # 16 kbit/s
+
+
 def safe_error_summary(error):
     # Never store raw backend response/exception text in a transcript receipt.
     if isinstance(error, (voice_contour.BackendRejected, voice_contour.LocalContourExhausted)):

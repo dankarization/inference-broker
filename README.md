@@ -7,7 +7,7 @@
 
 One queue for everything that needs the local GPU. Programs send jobs over HTTP;
 the broker keeps them in SQLite, decides who goes next, wakes the GPU machine and
-runs one language model job at a time and voice jobs beside it.
+runs one language model job at a time and voice jobs on their own workers.
 
 ```mermaid
 flowchart LR

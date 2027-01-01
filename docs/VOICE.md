@@ -76,23 +76,24 @@ retrying.
 ## Workers side by side
 
 With `BROKER_PARALLEL_VOICE=true` every voice worker has its own lane and takes one
-job at a time, while the language model runs as before. Without it the broker runs
-one job at a time in total.
+job at a time. Without it the broker runs one job at a time in total.
 
 GigaAM and Whisper medium may also run on the broker's machine, see
 [workers/README.md](../workers/README.md). Set `BROKER_LAPTOP_GIGAAM_URL`,
 `BROKER_LAPTOP_WHISPER_URL` and the matching `_TOKEN`:
 
-- Short audio (up to 1 MB in the request) goes to the laptop, longer audio to the GPU.
-- If the preferred worker is busy or does not answer, the other one takes the job.
-- Audio over 32 MB in the request waits for the GPU.
-- Meeting parts (`recording-v2.wav`) use the laptop only with
-  `BROKER_LAPTOP_RECORDINGS=true`. Its timing is per phrase, not per word.
+- Audio up to 5 minutes goes to the laptop, longer audio to the GPU.
+- The GPU takes short audio when the laptop does not answer, when the job has
+  waited 3 minutes, or when the GPU works on voice anyway.
+- The laptop takes audio up to 15 minutes while the GPU worker is busy or down.
+- A job that lost the laptop worker halfway is repeated on the GPU.
 
-Voice jobs share the video memory that Strata leaves free (`--vram-reserve-mib`);
-`BROKER_VOICE_GPU_MIB`, 3700 by default, is how much they may use together. A voice
-model stays loaded after its job and leaves when another one needs the room, when
-an Ollama model needs the card, or after the worker's idle time.
+The video card is used in turns. A voice job for the GPU waits for the language
+model job that is running; then Strata is unloaded and all GPU voice workers may
+run together, up to `BROKER_VOICE_GPU_MIB` (9000 by default). Their models stay
+loaded until the next language model job. Running both at once was slower: on the
+RTX 3060 Qwen4 wrote 45-64 tokens a second alone, 20-40 with voice models loaded
+and 9-14 while a long recording was transcribed.
 
 ## Sharing the GPU
 

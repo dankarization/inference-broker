@@ -3,8 +3,9 @@ from __future__ import annotations
 from copy import deepcopy
 from contextlib import contextmanager
 from dataclasses import replace
-import math
 import hashlib
+import http.client
+import math
 import json
 import logging
 import os
@@ -57,7 +58,7 @@ from .storage import (
 
 
 LOGGER = logging.getLogger("ollama_inference_broker.audit")
-# How long an Ollama job waits for voice jobs to leave the card.
+# How long a language model job waits for voice jobs to leave the card.
 GPU_WAIT_SECONDS = 900.0
 # Producer-storage columns that public job views leave out.
 LEGACY_HIDDEN_STORAGE_FIELDS = frozenset({
@@ -466,6 +467,8 @@ class Broker:
             # Existing rows remain historical; identities and queue ages survive.
             if "lane" not in columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN lane TEXT")
+            if "audio_seconds" not in columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN audio_seconds REAL")
             if "nextcloud_priority" not in columns:
                 self.db.execute(
                     "ALTER TABLE jobs ADD COLUMN nextcloud_priority "
@@ -786,12 +789,14 @@ class Broker:
                     adapter_options = {k: v for k, v in options.items() if k not in {"num_ctx", "num_predict"}}
                     if adapter_options:
                         payload["options"] = {**payload.get("options", {}), **adapter_options}
+        audio_seconds = None
         if source == "local-voice" or profile in VOICE_PROFILE_NAMES:
             if source != "local-voice" or profile not in VOICE_PROFILE_NAMES or kind != "transcribe":
                 raise ValueError("voice requires local-voice source, voice profile and transcribe kind")
             if profile in {voice.voice_cpu.PROFILE, voice.diarization.PROFILE} and (not external_id or not source_item_id):
                 raise ValueError("CPU/diarization voice requires durable correlation IDs")
             payload = voice.validate(payload, profile)
+            audio_seconds = voice.audio_seconds(payload)
         if source in NEXTCLOUD_SOURCES or profile == QWEN64_PROFILE:
             if source not in NEXTCLOUD_SOURCES or profile != QWEN64_PROFILE or kind != "generate":
                 raise ValueError("Nextcloud requires its dedicated source/profile and generate")
@@ -961,15 +966,15 @@ class Broker:
                 "INSERT INTO jobs(id,profile,kind,source,payload,state,created,"
                 "queued_at,source_item_id,external_id,input_storage_mode,input_ref,input_hash,"
                 "input_bytes,result_storage_mode,artifact_schema_version,producer_attempt_id,"
-                "ack_required,legacy_result_fallback,nextcloud_priority) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "ack_required,legacy_result_fallback,nextcloud_priority,audio_seconds) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, profile, kind, source, self.bodies.store(job_id, payload), "queued", now,
                  now, source_item_id, external_id, storage_fields["input_storage_mode"],
                  storage_fields["input_ref"], storage_fields["input_hash"],
                  storage_fields["input_bytes"], storage_fields["result_storage_mode"],
                  storage_fields["artifact_schema_version"], storage_fields["producer_attempt_id"],
                  storage_fields["ack_required"], storage_fields["legacy_result_fallback"],
-                 nextcloud_priority),
+                 nextcloud_priority, audio_seconds),
             )
             self.storage.record_admission(job_id, source, storage_fields, now)
             self._audit(
@@ -1271,6 +1276,7 @@ class Broker:
         data = dict(row)
         data.pop("priority", None)  # inert historic column is never public
         data.pop("lane", None)
+        data.pop("audio_seconds", None)
         if data["source"] != "nextcloud":
             data.pop("nextcloud_priority", None)
         for field in LEGACY_HIDDEN_STORAGE_FIELDS:
@@ -2437,7 +2443,7 @@ class Broker:
             enabled = policy.enabled_sources()
             allowed_sources = enabled if allowed_sources is None else enabled & allowed_sources
         profiles = VOICE_LANES[lane]
-        query = ("SELECT id,profile,source,created,queued_at,attempt_count,input_bytes,payload "
+        query = ("SELECT id,profile,source,created,queued_at,attempt_count,audio_seconds "
                  "FROM jobs INDEXED BY jobs_queued_profile WHERE state='queued' AND profile IN (%s)"
                  % ",".join("?" for _ in profiles))
         values = list(profiles)
@@ -2447,11 +2453,42 @@ class Broker:
         busy = {row[0] for row in self.db.execute(
             "SELECT lane FROM jobs WHERE state IN ('running','cancel_requested')")}
         for row in self.db.execute(query + " ORDER BY queued_at,id LIMIT 20", values):
-            if self.lanes.takes(lane, row, busy):
+            if self.lanes.takes(lane, row, busy, self.clock()):
                 self._last_scheduler_decision = {
                     "mode": "voice-lane", "lane": lane, "reason": "oldest job for this worker"}
                 return row
         return None
+
+    def _hand_to_gpu(self, job_id, lane, attempt_no, error):
+        """The laptop worker went away during a job: the GPU worker repeats it."""
+        from .lanes import is_laptop
+        if (lane is None or not is_laptop(lane) or attempt_no > 1
+                or not isinstance(error, (OSError, http.client.HTTPException))):
+            return False
+        self.lanes.lost(lane)
+        reason = voice.safe_error_summary(error)
+        with self.lock, self._claim_transaction():
+            now = self.clock()
+            source = self.db.execute("SELECT source FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+            if not self.db.execute(
+                    "UPDATE jobs SET state='queued',started=NULL,lease_until=NULL,"
+                    "requeue_count=requeue_count+1 WHERE id=? AND state='running'", (job_id,)).rowcount:
+                return False
+            self.db.execute(
+                "UPDATE job_attempts SET finished=?,outcome='failed',error=? WHERE job_id=? AND attempt_no=?",
+                (now, reason, job_id, attempt_no))
+            self._audit("job.requeued", job_id=job_id, source=source, attempt_no=attempt_no,
+                        from_state="running", to_state="queued", reason=reason, occurred=now)
+            self._refresh_health_cache_locked()
+        return True
+
+    def _voice_wants_gpu(self, allowed_sources, policy):
+        """Voice work for the card goes before the next language model job."""
+        from .lanes import VOICE_LANES
+        return any(
+            not self.lanes.down.get(lane) and (
+                self._running(lane) or self._next_voice(lane, allowed_sources, policy) is not None)
+            for lane in VOICE_LANES if lane.startswith("gpu-"))
 
     def _next(self, allowed_sources: frozenset[str] | None = None, policy: SourcePolicy | None = None,
               lane: str | None = None):
@@ -2607,6 +2644,8 @@ class Broker:
                 return False
             if lane not in (None, "llm") and self._next_voice(lane, allowed_sources, policy) is None:
                 return False
+            if lane == "llm" and self._voice_wants_gpu(allowed_sources, policy):
+                return False
             ready_sources = frozenset(row[0] for row in self.db.execute(
                 "SELECT DISTINCT source FROM jobs WHERE state='queued'"))
         enabled = policy.enabled_sources() if policy is not None else ready_sources
@@ -2646,6 +2685,8 @@ class Broker:
                 return False
             if self._running(lane):
                 return False
+            if lane is not None and lane.startswith("gpu-") and self._running("llm"):
+                return False  # waiting in the queue costs the job no time
             if lane in (None, "llm"):
                 row = self._next(allowed_sources, policy, lane)
             else:
@@ -2662,9 +2703,9 @@ class Broker:
                 float(profile.request_timeout_seconds) + (
                     # Switching models happens inside the lease too.
                     315.0 if row["profile"] == QWEN64_PROFILE
-                    or profile.executor == strata.EXECUTOR
-                    # An Ollama job first waits for running voice jobs.
-                    else 15.0 + (GPU_WAIT_SECONDS if lane == "llm" else 0.0)),
+                    or profile.executor == strata.EXECUTOR else 15.0)
+                # The job may first wait for voice jobs to leave the card.
+                + (GPU_WAIT_SECONDS if lane == "llm" else 0.0),
             )
             lease_until = now + lease_seconds
             decision = dict(self._last_scheduler_decision or {})
@@ -2718,6 +2759,8 @@ class Broker:
             self._execute(dict(execution_row, payload=self.bodies.load(
                 execution_row["id"], execution_row["payload"])))
         except Exception as exc:
+            if self._hand_to_gpu(row["id"], lane, attempt_no, exc):
+                return True
             with self.lock, self._claim_transaction():
                 finished = self.clock()
                 error_summary = (voice.safe_error_summary(exc) if execution_row["kind"] == "transcribe"
@@ -2749,22 +2792,20 @@ class Broker:
 
     def _execute(self, row):
         lane = dict(row).get("lane")
-        if lane != "llm" or self._target_executor(row) == strata.EXECUTOR:
+        if lane != "llm":
             return self._run_job(row, lane)
-        # Ollama needs the whole card: wait for voice jobs and free their models.
+        # A language model needs the whole card: wait for voice jobs, free their models.
         from . import voice_gpu
         deadline = time.monotonic() + GPU_WAIT_SECONDS
-        with self.gpu_memory.reserve("ollama", self.gpu_memory.total, deadline):
+        with self.gpu_memory.reserve("llm", self.gpu_memory.total, deadline):
             while not self.reconcile_executor_fence():
                 if time.monotonic() > deadline:
                     raise RuntimeError("a voice worker did not release the GPU")
                 time.sleep(1)
-            voice_gpu.release_idle(self)
+            if self.gpu_memory.voice_loaded:
+                voice_gpu.release_idle(self)
+                self.gpu_memory.voice_loaded = False
             return self._run_job(row, lane)
-
-    @staticmethod
-    def _target_executor(row):
-        return stored_profile(row["profile"]).executor
 
     def _run_job(self, row, lane):
         if row["profile"] not in PROFILES:

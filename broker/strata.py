@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -205,6 +206,7 @@ def project(value) -> dict | None:
 class StrataHTTP:
     def __init__(self, url: str, token: str):
         self.url, self.token = url.rstrip("/"), token
+        self._releasing = threading.Lock()
 
     def _call(self, path: str, body: dict | None = None, timeout: float = 10) -> dict:
         request = urllib.request.Request(
@@ -234,14 +236,15 @@ class StrataHTTP:
 
     def release(self) -> None:
         """Give the card back. An unreachable server holds no memory we could free."""
-        try:
-            if not self.loaded():
+        with self._releasing:  # Strata refuses a second request during the first
+            try:
+                if not self.loaded():
+                    return
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
                 return
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
-            return
-        self._call("/v1/unload", {}, timeout=60)
-        if self.loaded():
-            raise StrataError("Strata did not release the GPU")
+            self._call("/v1/unload", {}, timeout=60)
+            if self.loaded():
+                raise StrataError("Strata did not release the GPU")
 
     def run(self, kind: str, request: dict, timeout: float) -> dict:
         started, body = time.monotonic(), to_openai(kind, request)
