@@ -413,6 +413,8 @@ class Broker:
         }
 
     def _init_db(self):
+        # Takes effect only while the file is still empty; lets rotation return space.
+        self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         with self.db:
             self.db.execute("PRAGMA journal_mode=WAL")
             jobs_schema = """CREATE TABLE jobs (

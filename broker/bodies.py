@@ -28,7 +28,9 @@ class BodyUnavailable(RuntimeError):
 
 
 class BodyStore:
-    def __init__(self, database: str):
+    def __init__(self, database: str, *, sync: bool = True):
+        # Without sync the caller flushes the whole batch itself (see compact.py).
+        self.sync = sync
         self.directory = None if database == ":memory:" else Path(f"{database}.bodies")
 
     def _path(self, job_id: str) -> Path:
@@ -46,13 +48,14 @@ class BodyStore:
             with os.fdopen(descriptor, "wb") as file:
                 # Level 1 undoes the base64 overhead of audio at disk speed.
                 file.write(zlib.compress(raw, 1))
-                file.flush()
-                os.fsync(file.fileno())
+                if self.sync:
+                    file.flush()
+                    os.fsync(file.fileno())
             os.replace(temporary, self._path(job_id))
         except BaseException:
             Path(temporary).unlink(missing_ok=True)
             raise
-        if os.name == "posix":
+        if self.sync and os.name == "posix":
             directory = os.open(self.directory, os.O_RDONLY)
             try:
                 os.fsync(directory)
