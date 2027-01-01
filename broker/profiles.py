@@ -171,6 +171,20 @@ PROFILES = {
         max_concurrency=1, request_timeout_seconds=900,
         max_schema_bytes=65_536,
     ),
+    # The same three contracts on Qwen4 (Strata). The older profiles above stay
+    # for stored jobs and for going back.
+    "olya-vision-qwen4": Profile(
+        "olya-vision-qwen4", "strata/qwen4-35b-a3b-ud-q4_k_m-tools", 65_536, 16_384, 0,
+        request_timeout_seconds=900, max_images=16, max_schema_bytes=65_536, executor="strata",
+    ),
+    "olya-decision-qwen4": Profile(
+        "olya-decision-qwen4", "strata/qwen4-35b-a3b-ud-q4_k_m-tools", 65_536, 8_192, 0,
+        request_timeout_seconds=900, max_schema_bytes=16_384, executor="strata",
+    ),
+    "syncopia-memory-qwen4": Profile(
+        "syncopia-memory-qwen4", "strata/qwen4-35b-a3b-ud-q4_k_m-tools", 65_536, 8_192, 0,
+        request_timeout_seconds=900, max_schema_bytes=65_536, executor="strata",
+    ),
     # Explicit full-day text opt-in; old 64K extraction/freeform jobs stay unchanged.
     "syncopia-memory-qwen38-128k-v1": Profile(
         "syncopia-memory-qwen38-128k-v1", "qwen3.8:ad-iq2-xs", 131_072, 8_192, 1_800,

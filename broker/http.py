@@ -484,7 +484,7 @@ def serve(broker, host="127.0.0.1", port=8088, policy=None, storage_token=None, 
                 try:
                     job = submit_olya_decision(broker, body)
                     result = broker.wait_for_terminal(
-                        job["id"], PROFILES["olya-decision-qwen38"].request_timeout_seconds + 5,
+                        job["id"], PROFILES[job["profile"]].request_timeout_seconds + 5,
                     )
                     if result is None:
                         self._json(500, {"error": "submitted job disappeared"})
@@ -506,7 +506,7 @@ def serve(broker, host="127.0.0.1", port=8088, policy=None, storage_token=None, 
                 try:
                     job = submit_syncopia_memory(broker, body)
                     result = broker.wait_for_terminal(
-                        job["id"], PROFILES["syncopia-memory-qwen38"].request_timeout_seconds + 5,
+                        job["id"], PROFILES[job["profile"]].request_timeout_seconds + 5,
                     )
                     if result is None:
                         self._json(500, {"error": "submitted job disappeared"})

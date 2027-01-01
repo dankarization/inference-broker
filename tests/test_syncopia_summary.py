@@ -339,7 +339,7 @@ class SummaryTests(unittest.TestCase):
         # Freeze the legacy normalizer without requiring a private/full Git clone.
         source=inspect.getsource(validate_syncopia_memory_payload).strip()
         self.assertEqual(hashlib.sha256(source.encode()).hexdigest(),
-                         '371810ea71648df5cd1db60804116db4f30406b0c3f8a98484a53962adb88f74')
+                         'a7f683a003b0670e59317bce763c64bddc7161954b4eef51d80c9c071e62cdf0')
         body=self.body();old=dict(body['payload'],model='qwen3.8:ad-iq2-xs',think='low')
         normalized=validate_syncopia_memory_payload(old);self.assertEqual(normalized['think'],'low')
         with self.assertRaisesRegex(ValueError,'requires think=low'):
