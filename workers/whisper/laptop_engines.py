@@ -195,7 +195,6 @@ class LaptopWhisperEngine(WhisperGPUEngine):
         super().__init__(model_dir, glossary, min_free_mib=1, **options)
         self.model_id = "whisper-medium-q8-laptop-vulkan"
         self.binary, self.threads = Path(binary), threads
-        import faster_whisper.vad  # noqa: F401 - loaded now: a failure later would lose a job
         self._revision = None
 
     def _ensure_model(self):
