@@ -40,10 +40,6 @@ PROFILES = {
         "nextcloud-eval-qwen-64k-v1", "qwen3-vl:30b", 65_536, 16_384, 300,
         max_images=4, request_timeout_seconds=1800,
     ),
-    "nextcloud-eval-strata-64k-v1": Profile(
-        "nextcloud-eval-strata-64k-v1", "strata/qwen4-35b-a3b-ud-q4_k_m-tools", 65_536, 16_384, 300,
-        max_images=4, request_timeout_seconds=1800, executor="strata",
-    ),
     "eval-gemma4-12b": Profile(
         "eval-gemma4-12b", "gemma4:12b", 8_192, 2_048, 300,
         request_timeout_seconds=900, max_images=4,

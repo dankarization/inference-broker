@@ -142,11 +142,13 @@ def main() -> None:
         broker.llamacpp_executor = LlamaCppHTTP(os.environ["BROKER_LLAMACPP_URL"], token,
             chat_enabled=dispatch_enabled(os.environ.get("BROKER_LLAMACPP_CHAT_ENABLED", "false")))
     if os.environ.get("BROKER_STRATA_URL"):
-        from .strata import StrataHTTP
+        from .strata import StrataHTTP, take_nextcloud
         token = storage_token(os.environ.get("BROKER_STRATA_TOKEN_FILE"), "BROKER_STRATA_TOKEN_FILE")
         if not token:
             raise ValueError("BROKER_STRATA_URL requires BROKER_STRATA_TOKEN_FILE")
         broker.strata = StrataHTTP(os.environ["BROKER_STRATA_URL"], token)
+        if dispatch_enabled(os.environ.get("BROKER_STRATA_NEXTCLOUD", "false")):
+            take_nextcloud()
     asr_api = None
     if os.environ.get("BROKER_ASR_SPOOL"):
         from .asr import ASRAPI, Spool, WhisperExecutor, WhisperHTTP

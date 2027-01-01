@@ -9,7 +9,6 @@ from typing import Any
 
 from .profiles import PROFILES
 from .qwen_budget import PROFILE as QWEN64_PROFILE
-from .strata import NEXTCLOUD_PROFILE as STRATA_NEXTCLOUD_PROFILE
 
 
 class CompatibilityError(ValueError):
@@ -414,7 +413,7 @@ GEMMA26_CONTRACT = dict(
     options=dict(num_ctx=16384, num_predict=4096, temperature=0),
     keep_alive=300, stream=False,
 )
-QWEN_EVAL_PROFILES = frozenset({"nextcloud-eval-qwen", QWEN64_PROFILE, STRATA_NEXTCLOUD_PROFILE})
+QWEN_EVAL_PROFILES = frozenset({"nextcloud-eval-qwen", QWEN64_PROFILE})
 NEXTCLOUD_PROFILES = frozenset({"nextcloud-qwen3-vl", "nextcloud-verify-gemma26"}) | QWEN_EVAL_PROFILES
 NEXTCLOUD_SOURCES = frozenset({"nextcloud", "nextcloud-alt10"})
 
