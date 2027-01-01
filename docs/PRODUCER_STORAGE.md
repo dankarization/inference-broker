@@ -169,149 +169,22 @@ Inspect `GET /v1/storage/health` and `GET /v1/metrics` for DB/WAL bytes, configu
 limits, and the last checkpoint result. The unacked and quarantined health
 counts use dedicated partial indexes, so polling does not scan payload-heavy
 legacy history while holding the broker lock.
-Startup and the migration CLI reject pragma values outside SQLite's signed
-integer ranges and verify that SQLite applied both values exactly.
-The shared migration also backfills producer-storage audit visibility and
-builds the same public audit/history partial indexes used after restart, so a
-copy preflight exercises the complete startup schema cost. The queued-at
+Startup rejects pragma values outside SQLite's signed
+integer ranges and verifies that SQLite applied both values exactly.
+Startup also backfills producer-storage audit visibility and builds the public
+audit/history partial indexes. The queued-at
 compatibility backfill uses a persistent partial index. After the one-time
 migration, startup checks an empty index instead of scanning every payload row.
 Storage health uses partial indexes and trigger-maintained source usage counters.
 
-Apply the schema to an explicit safe copy and write a payload-free report:
+## Shrinking a database, rollout and rollback
 
-```bash
-python3 -m broker.migration \
-  --database /path/to/broker.schema-copy.sqlite3 \
-  --report /path/to/migration-report.json
-```
+`python3 -m broker.compact OLD.sqlite3 NEW.sqlite3` writes a compact copy with
+retention applied and large bodies moved to files. Run it with the broker
+stopped; it only reads the old file. `--rehearsal` skips syncing to disk, for a
+trial run on a copy.
 
-The command refuses a missing path. Its report contains only schema names,
-counts, integrity results, and file/WAL policy metrics. It also refuses a
-`--report` path that resolves to the database itself through a direct path,
-symlink, or hard link.
-
-Forecast retention against a read-only database or copy:
-
-```bash
-python3 -m broker.retention_migration \
-  --database /path/to/broker.read-only-copy.sqlite3 \
-  --report /path/to/retention-forecast.json
-```
-
-Historical adoption uses one source-scoped manifest per producer. Each entry
-contains job identity, producer attempt, input/result CAS references, canonical
-hashes/byte sizes, persisted timestamps, and readback timestamps. The tool
-recomputes hashes from copied inline JSON and rejects active, failed,
-cancelled, missing, cross-source, or conflicting jobs. It never mutates the
-source database:
-
-See [`retention-manifest.example.json`](retention-manifest.example.json) for
-the complete manifest shape. Placeholder hashes are not valid evidence.
-
-```bash
-python3 -m broker.retention_migration \
-  --database /path/to/broker.read-only-copy.sqlite3 \
-  --policy /path/to/staged-sources.json \
-  --manifest /path/to/olya-vision.manifest.json \
-  --output-database /path/to/broker.repacked.sqlite3 \
-  --report /path/to/repack-report.json
-```
-
-`--floor-output` creates a clearly marked, non-deployable lower-bound artifact
-by removing terminal bodies without durability evidence. Use it only to prove
-the physical floor imposed by queued/running data. It is not a migration
-candidate.
-
-For the terminal-lifecycle contract, build a deployable out-of-place database
-with the exact live policy (including disabled historical sources):
-
-```bash
-python3 -m broker.retention_migration \
-  --database /path/to/broker.snapshot.sqlite3 \
-  --policy /path/to/staged-sources.json \
-  --terminal-output /path/to/broker.terminal-repacked.sqlite3 \
-  --report /path/to/terminal-repack-report.json
-```
-
-The tool hashes bodies before clearing them, preserves active/FIFO and recent
-retry-body SHA-256 identities, uses a disposable staging file, and publishes
-only after `integrity_check`, FK, WAL=0, and strict `<2 GiB` checks pass.
-
-Stage safe flags in the **live** policy without copying the repository's sample
-weights over operator changes:
-
-```bash
-python3 -m broker.storage_policy \
-  --policy ~/.local/state/ollama-inference-broker/sources.json \
-  --output /path/to/staged-sources.json
-```
-
-The tool fails unless normalized `enabled`, `weight`, and
-`admission_allowed` values are byte-for-byte equivalent before and after. It
-allowlists only currently present approved producer sources, leaves unknown
-sources untouched, and always stages ACK optional,
-legacy fallback on, and compaction off. `--apply` performs an fsync + atomic
-replace after the operator preserves the original policy for rollback. The
-apply aborts if any process replaces or modifies the live policy after it was
-read. It also takes the same adjacent owner-only lock used by runtime
-source-control writers, closing the compare/replace race and preserving
-concurrent source-control changes.
-
-## Rollout and rollback
-
-Before restart, drain new claims while allowing the current lease to finish,
-then create a consistent SQLite backup, restore-read it, preserve the previous
-release and policy, and record state counts. Because the additive job columns
-would be visible through the unpatched parent's legacy `SELECT *` serializer,
-prepare an immutable metadata-safe rollback release before migration:
-
-```bash
-python3 -m broker.rollback_guard \
-  --source-release /path/to/reviewed-parent-release \
-  --output-release /path/to/rollback-protected-release
-```
-
-The tool accepts only the complete reviewed parent release manifest and its
-`broker/service.py` hash, then copies the release without Git/cache state. It
-injects the complete legacy-hidden storage-field filter, suppresses payload/result
-bodies for producer-storage rows, marks rollback-time audit events with the
-persisted producer-storage visibility bit, suppresses those audit rows from
-legacy public reads, and blocks unauthenticated per-job/bulk mutation plus
-legacy dispatch for producer-storage jobs. After copying, it verifies the
-staged pre-patch tree against the same complete manifest, closing source-copy
-races. It then compiles the patched source, fsyncs every regular file and
-directory before publishing the artifact, and reports only paths and hashes.
-The output must be outside the source release tree. Build the source from the
-exact reviewed parent archive; any added, missing, changed, or concurrently
-replaced release file fails the manifest check. Verify the rollback copy with
-`compileall` and the legacy API test before continuing.
-Deploy a new immutable release and atomically switch the service working
-directory. After restart verify HTTP health,
-payload-free storage health, unchanged source weights, state counts, receipt
-tables, `quick_check`, `foreign_key_check`, and journal logs.
-
-Rollback atomically activates the prepared metadata-safe parent release and
-original policy, then restarts the service. The additive tables/columns are
-intentionally left in place; the guarded legacy serializer hides them. Never
-activate the unpatched parent after schema migration, and never delete or
-reverse-migrate the production DB during rollback.
-
-### Retention rollout checklist
-
-1. Freeze the source-policy fingerprint and take a consistent DB+WAL backup.
-2. Generate producer manifests from durable stores; independently read back
-   every referenced object before setting `readback_at`.
-3. Run forecast and reject any manifest error, active-row selection, conflict,
-   or source mismatch.
-4. Build the out-of-place database, require `integrity_check=ok`, zero foreign
-   key violations, WAL `0`, exact queued/running identity/FIFO parity, and the
-   expected source/state counts.
-5. Preserve the old DB and WAL as the canonical rollback pair. Stop the broker,
-   re-check queue/leases, atomically swap the verified repack, then enable
-   retention for one source only.
-6. Restart and prove HTTP readiness, storage health, usage counters, bounded
-   WAL, producer read/ACK compatibility, and automatic incremental shrink.
-7. Roll back by stopping the broker, restoring the preserved DB+WAL and policy,
-   activating the previous immutable release, and rechecking queue identity.
-   Do not reverse-migrate or VACUUM the rollback database.
+Keep the old database until the new one has proved itself, then point
+`BROKER_DB` at the new one and deploy with `scripts/deploy.sh`. To go back,
+start the previous release with the database it used. Do not reverse-migrate a
+production database: added tables and columns are harmless to older code.

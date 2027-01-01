@@ -48,7 +48,6 @@ from .policy import (
     normalize_source_policy,
     source_policy_write_lock,
 )
-from .rollback_guard import LEGACY_HIDDEN_STORAGE_FIELDS
 from .storage import (
     DEFAULT_CHECKPOINT_INTERVAL_SECONDS,
     DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
@@ -64,6 +63,16 @@ from .storage import (
 
 
 LOGGER = logging.getLogger("ollama_inference_broker.audit")
+# Producer-storage columns that public job views leave out.
+LEGACY_HIDDEN_STORAGE_FIELDS = frozenset({
+    "input_storage_mode", "input_ref", "input_hash", "input_bytes",
+    "input_received_at", "result_storage_mode", "result_ref", "result_hash",
+    "result_bytes", "delivery_state", "delivery_attempt_count",
+    "last_delivery_at", "acked_at", "retention_until", "compaction_after",
+    "artifact_schema_version", "compaction_state", "producer_attempt_id",
+    "ack_required", "legacy_result_fallback", "quarantined_at", "compacted_at",
+    "body_retention_until", "metadata_retention_until", "retention_class",
+})
 OBSERVER_READ_DEADLINE_SECONDS = 0.75
 FORECAST_MAX_RAW_LANES = 512
 SCHEDULING_HORIZON_SECONDS = 60 * 60
