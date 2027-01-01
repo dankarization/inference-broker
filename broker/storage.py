@@ -29,6 +29,8 @@ DEFAULT_WAL_BUDGET_BYTES = 128 * 1024 * 1024
 DEFAULT_CHECKPOINT_INTERVAL_SECONDS = 60.0
 DEFAULT_MAINTENANCE_INTERVAL_SECONDS = 60.0
 DEFAULT_MAINTENANCE_ROWS = 25
+DEFAULT_SWEEP_INTERVAL_SECONDS = 600.0
+AUDIT_RETENTION_SECONDS = 90 * 86_400
 DEFAULT_MAINTENANCE_BYTES = 4 * 1024 * 1024
 DEFAULT_MAINTENANCE_OVERSIZE_BYTES = 64 * 1024 * 1024
 DEFAULT_INCREMENTAL_VACUUM_PAGES = 1024
@@ -542,6 +544,7 @@ class StorageManager:
         wal_budget_bytes: int = DEFAULT_WAL_BUDGET_BYTES,
         checkpoint_interval_seconds: float = DEFAULT_CHECKPOINT_INTERVAL_SECONDS,
         min_free_space_bytes: int = DEFAULT_MIN_FREE_SPACE_BYTES,
+        bodies: Any = None,
     ) -> None:
         if (
             wal_budget_bytes <= 0
@@ -565,6 +568,8 @@ class StorageManager:
         self.last_checkpoint: dict[str, Any] | None = None
         self._last_checkpoint_at = 0.0
         self._last_maintenance_at = 0.0
+        self.bodies = bodies
+        self._last_sweep_at = 0.0
         self.auto_vacuum_mode = int(self.db.execute("PRAGMA auto_vacuum").fetchone()[0])
         self.freelist_bytes = (
             int(self.db.execute("PRAGMA freelist_count").fetchone()[0])
@@ -1549,6 +1554,15 @@ class StorageManager:
             "broker_results_expired_bytes": changed_bytes,
         }
 
+    def _sweep(self, now: float) -> None:
+        """Drop unreferenced body files and old audit rows that belong to no job."""
+        self._last_sweep_at = now
+        if self.bodies is not None:
+            self.bodies.sweep(self.db, self.lock)
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM audit_events WHERE job_id IS NULL AND occurred<?",
+                            (now - AUDIT_RETENTION_SECONDS,))
+
     def maybe_maintain(self, *, force: bool = False) -> dict[str, Any] | None:
         """Run one bounded retention cycle; policy-off is a zero-write default."""
         now = self.clock()
@@ -1561,6 +1575,8 @@ class StorageManager:
         policy = self.policy_getter()
         if policy is None:
             return {"sources": {}, "changed": 0, "incremental_vacuum_pages": 0}
+        if force or now - self._last_sweep_at >= DEFAULT_SWEEP_INTERVAL_SECONDS:
+            self._sweep(now)
         reports: dict[str, Any] = {}
         changed = 0
         retention_active = False

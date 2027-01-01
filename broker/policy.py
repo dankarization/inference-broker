@@ -15,11 +15,11 @@ class SourcePolicyError(ValueError):
 
 
 RETENTION_DEFAULTS = {
-    "retention_enabled": False,
+    "retention_enabled": True,
     "acked_body_retention_seconds": 3_600,
     "unacked_terminal_retention_seconds": 7 * 86_400,
     "failed_cancelled_retention_seconds": 7 * 86_400,
-    "metadata_retention_seconds": 180 * 86_400,
+    "metadata_retention_seconds": 90 * 86_400,
     "receipt_retention_seconds": 365 * 86_400,
     "tombstone_retention_seconds": 5 * 365 * 86_400,
     "inline_budget_bytes": 128 * 1024 * 1024,

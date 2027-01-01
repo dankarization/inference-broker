@@ -38,6 +38,7 @@ from . import residency
 from . import voice, llamacpp, llamacpp_chat
 from .evaluation import normalize_request as normalize_evaluation_request
 from .evaluation import validate_result as validate_evaluation_result
+from .bodies import MARK as BODY_MARK, BodyStore, BodyUnavailable
 from .asr import PROFILE as ASR_PROFILE, validate_payload as validate_asr_payload
 from .openclaw import (normalize_request as normalize_openclaw_request,
                        validate_result as validate_openclaw_result)
@@ -319,6 +320,7 @@ class Broker:
         self.database = str(database)
         self.db = sqlite3.connect(self.database, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.bodies = BodyStore(self.database)
         self.lock = threading.RLock()
         self.completed = threading.Condition(self.lock)
         self._dispatcher = None
@@ -374,6 +376,7 @@ class Broker:
             wal_budget_bytes=int(wal_budget_bytes),
             checkpoint_interval_seconds=float(checkpoint_interval_seconds),
             min_free_space_bytes=int(min_free_space_bytes),
+            bodies=self.bodies,
         )
         self.recover()
         self._restore_model_batches()
@@ -760,6 +763,8 @@ class Broker:
             raise ValueError("transcription uses its dedicated executor contract")
         if not isinstance(payload, dict):
             raise ValueError("payload must be an object")
+        if BODY_MARK in payload:
+            raise ValueError(f"payload field {BODY_MARK} is reserved")
         payload = deepcopy(payload)
         legacy_payload = deepcopy(payload)
         if profile in syncopia_summary.MODELS:
@@ -1047,7 +1052,7 @@ class Broker:
                 "input_bytes,result_storage_mode,artifact_schema_version,producer_attempt_id,"
                 "ack_required,legacy_result_fallback,nextcloud_priority) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (job_id, profile, kind, source, json.dumps(payload), "queued", now,
+                (job_id, profile, kind, source, self.bodies.store(job_id, payload), "queued", now,
                  now, source_item_id, external_id, storage_fields["input_storage_mode"],
                  storage_fields["input_ref"], storage_fields["input_hash"],
                  storage_fields["input_bytes"], storage_fields["result_storage_mode"],
@@ -1363,7 +1368,10 @@ class Broker:
         if data["profile"] in syncopia_summary.MODELS:
             data["input_hash"] = row["input_hash"]
             data["input_bytes"] = row["input_bytes"]
-        data["payload"] = json.loads(data["payload"])
+        try:
+            data["payload"] = json.loads(self.bodies.load(data["id"], data["payload"]))
+        except BodyUnavailable:
+            data["payload"] = {}
         if data["profile"] == voice.voice_cpu.PROFILE and data["payload"] == {}:
             data.pop("payload")  # terminal cleanup: correlate using the original input_hash
         if data.get("result_json") is not None:
@@ -2772,7 +2780,8 @@ class Broker:
             if execution_row is None:
                 raise RuntimeError("claimed job disappeared before execution")
         try:
-            self._execute(execution_row)
+            self._execute(dict(execution_row, payload=self.bodies.load(
+                execution_row["id"], execution_row["payload"])))
         except Exception as exc:
             with self.lock, self._claim_transaction():
                 finished = self.clock()
@@ -2973,6 +2982,8 @@ class Broker:
             self._complete_time_batch(row["id"], finished)
             self._refresh_health_cache_locked()
             self.completed.notify_all()
+        if final == "completed":
+            self.bodies.discard(row["id"])
 
     def wait_for_terminal(
         self, job_id: str, timeout_seconds: float, *, hydrate_pending: bool = True,

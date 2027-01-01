@@ -83,6 +83,7 @@ class ProducerStorageTests(unittest.TestCase):
             "legacy_result_fallback": True,
             "compaction_grace_seconds": 0,
             "quarantine_grace_seconds": 0,
+            "retention_enabled": False,
             **overrides,
         }
         self.policy_path.write_text(json.dumps({
