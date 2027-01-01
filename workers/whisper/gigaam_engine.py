@@ -399,6 +399,11 @@ def clean_result(result: Any) -> str:
 class GigaAMEngine:
     """One lazily loaded model shared by sequential HTTP jobs."""
 
+    model_id = MODEL_ID
+    supports_recording_v2 = False
+    supports_language_override = False
+    supported_languages = frozenset({"ru"})
+
     def __init__(self, cache_dir: Path, *, ffmpeg: str = "ffmpeg.exe"):
         self.cache_dir = Path(cache_dir)
         self.ffmpeg = ffmpeg
@@ -451,8 +456,13 @@ class GigaAMEngine:
         max_audio_seconds: int = 7200,
         deadline: float | None = None,
         observer: Callable[[str, dict[str, Any]], None] | None = None,
+        language: str | None = None,
+        recording_v2: bool = False,
     ) -> dict[str, Any]:
         """Transcribe one upload and optionally report metadata-only trace events."""
+
+        if recording_v2 or language not in (None, "ru"):
+            raise CandidateRejected("unsupported option")
 
         def emit(event: str, **fields: Any) -> None:
             if observer is not None:

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from gigaam_engine import CandidateRejected, GigaAMEngine, MODEL_ID
+from isolated_engine import IsolatedEngine, serve_child
 
 
 LOG = logging.getLogger("gigaam_worker")
@@ -903,11 +904,14 @@ def main() -> int:
     parser.add_argument("--env", type=Path, required=True)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--skip-listener-check", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.skip_listener_check and not args.check:
         parser.error("--skip-listener-check requires --check")
     load_env_file(args.env)
     config = Config.from_environment()
+    if args.child:
+        serve_child(GigaAMEngine(config.cache_dir, ffmpeg=config.ffmpeg))
     log_path = args.env.parent / "gigaam-worker.log"
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -931,7 +935,10 @@ def main() -> int:
             stop_process_deadline(watchdog)
         print(json.dumps({"ok": True, "model": MODEL_ID, "cache": str(config.cache_dir)}))
         return 0
-    server = WorkerServer((config.bind_host, config.port), config,
+    engine = IsolatedEngine(GigaAMEngine(config.cache_dir, ffmpeg=config.ffmpeg),
+                            [sys.executable, str(Path(__file__).resolve()),
+                             "--env", str(args.env.resolve()), "--child"])
+    server = WorkerServer((config.bind_host, config.port), config, engine=engine,
                           track_requests=os.environ.get("VOICE_WORKER_REQUEST_TRACKING", "0") == "1")
     config.temp_dir.mkdir(parents=True, exist_ok=True)
     cleanup_stale_jobs(config.temp_dir)
@@ -946,7 +953,8 @@ def main() -> int:
         server.serve_forever(poll_interval=0.5)
     finally:
         server.server_close()
-    return 0
+        server.close_engine()
+    return 1 if server.restart_required else 0
 
 
 if __name__ == "__main__":
